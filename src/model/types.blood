@@ -1,0 +1,300 @@
+/// Generic request/response IR, provider kinds, and ZDR/residency policy types.
+/// Zero caller lock-in: shared base layer (`bloodpool.model`).
+namespace bloodpool.model
+
+/// Supported upstream LLM and agent provider protocol profiles.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ProviderKind {
+    AcpStdio,
+    Gemini,
+    Anthropic,
+    OpenAiCompat,
+    MatildaAu,
+    Ollama,
+}
+
+/// Canonical lowercase wire name for a [[ProviderKind]].
+pub fn ProviderKind.as_str(k: ProviderKind) -> str {
+    match k {
+        .AcpStdio => "acp_stdio",
+        .Gemini => "gemini",
+        .Anthropic => "anthropic",
+        .OpenAiCompat => "openai_compat",
+        .MatildaAu => "matilda_au",
+        .Ollama => "ollama",
+    }
+}
+
+/// Parses a provider kind from its canonical or common alias string.
+pub fn ProviderKind.from_str(s: str) -> Option<ProviderKind> {
+    match s.trim() {
+        "acp_stdio" | "acp" | "AcpStdio" => .Some(.AcpStdio),
+        "gemini" | "Gemini" => .Some(.Gemini),
+        "anthropic" | "Anthropic" => .Some(.Anthropic),
+        "openai_compat" | "openai" | "OpenAiCompat" => .Some(.OpenAiCompat),
+        "matilda_au" | "matilda" | "MatildaAu" => .Some(.MatildaAu),
+        "ollama" | "Ollama" => .Some(.Ollama),
+        _ => .None,
+    }
+}
+
+/// Returns `true` when the provider profile communicates over HTTP/SSE.
+pub fn ProviderKind.is_http(k: ProviderKind) -> bool {
+    match k {
+        .AcpStdio => false,
+        .Gemini | .Anthropic | .OpenAiCompat | .MatildaAu | .Ollama => true,
+    }
+}
+
+/// Regional data-residency constraint for request routing and egress policy.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum DataResidency {
+    Any,
+    Au,
+    Eu,
+    Us,
+    LocalOnly,
+}
+
+/// Canonical wire name for a [[DataResidency]] classification.
+pub fn DataResidency.as_str(r: DataResidency) -> str {
+    match r {
+        .Any => "any",
+        .Au => "au",
+        .Eu => "eu",
+        .Us => "us",
+        .LocalOnly => "local_only",
+    }
+}
+
+/// Parses a residency constraint string into a [[DataResidency]].
+pub fn DataResidency.from_str(s: str) -> Option<DataResidency> {
+    match s.trim() {
+        "any" | "Any" => .Some(.Any),
+        "au" | "AU" | "Au" | "australia" => .Some(.Au),
+        "eu" | "EU" | "Eu" | "europe" => .Some(.Eu),
+        "us" | "US" | "Us" => .Some(.Us),
+        "local_only" | "local" | "LocalOnly" => .Some(.LocalOnly),
+        _ => .None,
+    }
+}
+
+/// Returns `true` when routing to `target` satisfies the required `policy`.
+pub fn DataResidency.allows(policy: DataResidency, target: DataResidency) -> bool {
+    match policy {
+        .Any => true,
+        .LocalOnly => target == .LocalOnly,
+        .Au => target == .Au || target == .LocalOnly,
+        .Eu => target == .Eu || target == .LocalOnly,
+        .Us => target == .Us || target == .LocalOnly,
+    }
+}
+
+/// Zero-data-retention (ZDR) and residency policy attached to requests and defaults.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ZdrPolicy {
+    pub require_zero_retention: bool = false,
+    pub residency: DataResidency = .Any,
+    pub allow_training: bool = false,
+    pub allow_fallback_cross_region: bool = false,
+}
+
+/// Permissive default policy that still forbids model training on caller data.
+pub fn ZdrPolicy.default() -> ZdrPolicy {
+    ZdrPolicy {
+        require_zero_retention: false,
+        residency: .Any,
+        allow_training: false,
+        allow_fallback_cross_region: false,
+    }
+}
+
+/// Strict Australian sovereign policy requiring zero data retention and AU/local egress.
+pub fn ZdrPolicy.strict_au() -> ZdrPolicy {
+    ZdrPolicy {
+        require_zero_retention: true,
+        residency: .Au,
+        allow_training: false,
+        allow_fallback_cross_region: false,
+    }
+}
+
+/// Strict local-only policy forbidding all remote egress.
+pub fn ZdrPolicy.local_only() -> ZdrPolicy {
+    ZdrPolicy {
+        require_zero_retention: true,
+        residency: .LocalOnly,
+        allow_training: false,
+        allow_fallback_cross_region: false,
+    }
+}
+
+/// Checks whether a candidate provider satisfies this policy.
+pub fn ZdrPolicy.permits(
+    p: ZdrPolicy,
+    target: DataResidency,
+    provider_zdr: bool,
+    provider_no_training: bool,
+) -> bool {
+    if p.require_zero_retention && !provider_zdr {
+        return false
+    }
+    if !p.allow_training && !provider_no_training {
+        return false
+    }
+    DataResidency.allows(p.residency, target)
+}
+
+/// Generic message role in a chat completion request.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+/// Generic conversational message with optional speaker or tool-call correlation.
+@derive(Eq, Show, std.Json)
+pub struct Message {
+    pub role: Role,
+    pub content: str,
+    pub name: Option<str> = .None,
+    pub tool_call_id: Option<str> = .None,
+}
+
+/// Generic tool schema advertised to a model.
+@derive(Eq, Show, std.Json)
+pub struct ToolDefinition {
+    pub name: str,
+    pub description: str = "",
+    pub parameters_json: str = "{}",
+}
+
+/// Tool invocation emitted by an upstream model.
+@derive(Eq, Show, std.Json)
+pub struct ToolCall {
+    pub id: str,
+    pub name: str,
+    pub arguments_json: str,
+}
+
+/// Normalised token usage counters returned across all providers.
+@derive(Copy, Eq, Show, std.Json)
+pub struct TokenUsage {
+    pub input_tokens: u64 = 0,
+    pub output_tokens: u64 = 0,
+    pub cached_tokens: u64 = 0,
+    pub reasoning_tokens: u64 = 0,
+}
+
+/// Returns zeroed token usage counters.
+pub fn TokenUsage.zero() -> TokenUsage {
+    TokenUsage {
+        input_tokens: 0u64,
+        output_tokens: 0u64,
+        cached_tokens: 0u64,
+        reasoning_tokens: 0u64,
+    }
+}
+
+/// Returns total billed/observed tokens (`input + output + reasoning`).
+/// `cached_tokens` is a subset detail of `input_tokens` and is not double-counted.
+pub fn TokenUsage.total(u: TokenUsage) -> u64 {
+    u.input_tokens + u.output_tokens + u.reasoning_tokens
+}
+
+/// Normalised completion stop reason.
+@derive(Copy, Eq, Show, std.Json)
+pub enum FinishReason {
+    Stop,
+    Length,
+    ToolCalls,
+    ContentFilter,
+    Cancelled,
+    Error,
+}
+
+/// Scheduling priority class used by the pacing and failover layers.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Priority {
+    Interactive,
+    Normal,
+    Batch,
+}
+
+/// Generic upstream inference request independent of any specific caller.
+@derive(Eq, Show, std.Json)
+pub struct ChatRequest {
+    pub request_id: str,
+    pub model: str,
+    pub messages: Vec<Message>,
+    pub system_prompt: Option<str> = .None,
+    pub tools: Vec<ToolDefinition>,
+    pub max_tokens: Option<u64> = .None,
+    pub temperature: Option<f64> = .None,
+    pub stream: bool = false,
+    pub priority: Priority = .Normal,
+    pub policy: ZdrPolicy = ZdrPolicy { require_zero_retention: false, residency: .Any, allow_training: false, allow_fallback_cross_region: false },
+    pub client_id: Option<str> = .None,
+    pub session_hint: Option<str> = .None,
+}
+
+/// Generic upstream inference response normalised across all provider adapters.
+@derive(Eq, Show, std.Json)
+pub struct ChatResponse {
+    pub request_id: str,
+    pub provider: str,
+    pub provider_kind: ProviderKind,
+    pub provider_response_id: str = "",
+    pub model: str,
+    pub content: str,
+    pub tool_calls: Vec<ToolCall>,
+    pub finish_reason: FinishReason = .Stop,
+    pub usage: TokenUsage,
+    pub ttft_ms: u64 = 0,
+    pub duration_ms: u64 = 0,
+    pub cost_usd_micros: u64 = 0,
+    pub cache_hit: bool = false,
+}
+
+/// Normalised streaming event emitted while consuming SSE or ACP streams.
+@derive(Eq, Show, std.Json)
+pub enum StreamEvent {
+    Start { provider: str, provider_response_id: str, model: str },
+    TextDelta { text: str },
+    ToolCallDelta { id: str, name: Option<str>, arguments_delta: str },
+    Usage { usage: TokenUsage },
+    Done { finish_reason: FinishReason, usage: TokenUsage },
+}
+
+/// Operational health state of a provider or pooled session.
+@derive(Copy, Eq, Show, std.Json)
+pub enum HealthState {
+    Healthy,
+    Degraded,
+    Unhealthy,
+    Draining,
+}
+
+/// Canonical error classification for routing, circuit breakers, and failover.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ErrorCategory {
+    Auth,
+    RateLimit,
+    Overloaded,
+    QuotaExhausted,
+    Timeout,
+    PolicyDenied,
+    InvalidRequest,
+    ProviderError,
+    Unavailable,
+}
+
+/// Returns `true` when an error category is generally eligible for fallback failover.
+pub fn ErrorCategory.is_retryable(c: ErrorCategory) -> bool {
+    match c {
+        .RateLimit | .Overloaded | .QuotaExhausted | .Timeout | .Unavailable => true,
+        .Auth | .PolicyDenied | .InvalidRequest | .ProviderError => false,
+    }
+}

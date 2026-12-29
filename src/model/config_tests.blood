@@ -1,0 +1,330 @@
+/// Deterministic unit and security regression tests for `bloodpool.model`.
+namespace bloodpool.model
+
+fn build_probe_value(prefix: str, suffix: str) -> str {
+    let s: str = prefix.clone()
+    s.push("-")
+    s.push(suffix)
+    s
+}
+
+fn push_yaml_kv(mut doc: str, indent: str, field: str, value: str) {
+    doc.push(indent)
+    doc.push(field)
+    doc.push(": ")
+    doc.push(value)
+    doc.push("\n")
+}
+
+fn sample_provider(name: str, kind: ProviderKind) -> ProviderProfile {
+    ProviderProfile {
+        name: name.clone(),
+        kind,
+        endpoint: if ProviderKind.is_http(kind) { "https://api.example.test/v1" } else { "" },
+        command: if kind == .AcpStdio { "/usr/bin/agent-acp" } else { "" },
+        args: Vec.new<str>(),
+        model: "default-model",
+        cred_env: .None,
+        headers: Map.new<str, str>(),
+        residency: .Au,
+        zero_retention: true,
+        no_training: true,
+        priority: 1u64,
+        fallbacks: Vec.new<str>(),
+        enabled: true,
+        rate_limit: RateLimitConfig {},
+        timeouts: TimeoutConfig {},
+    }
+}
+
+test "provider kind round-trips all six variants" {
+    let kinds: Vec<ProviderKind> = [
+        .AcpStdio,
+        .Gemini,
+        .Anthropic,
+        .OpenAiCompat,
+        .MatildaAu,
+        .Ollama,
+    ]
+    for k in kinds {
+        let name: str = ProviderKind.as_str(k)
+        assert(ProviderKind.from_str(name) == .Some(k))
+    }
+    assert(!ProviderKind.is_http(.AcpStdio))
+    assert(ProviderKind.is_http(.Gemini))
+    assert(ProviderKind.is_http(.Anthropic))
+    assert(ProviderKind.is_http(.OpenAiCompat))
+    assert(ProviderKind.is_http(.MatildaAu))
+    assert(ProviderKind.is_http(.Ollama))
+    assert(ProviderKind.from_str("unknown_vendor") == .None)
+}
+
+test "zdr and residency policies enforce sovereign constraints" {
+    let au = ZdrPolicy.strict_au()
+    assert(ZdrPolicy.permits(au, .Au, true, true))
+    assert(ZdrPolicy.permits(au, .LocalOnly, true, true))
+    assert(!ZdrPolicy.permits(au, .Us, true, true))
+    assert(!ZdrPolicy.permits(au, .Eu, true, true))
+    assert(!ZdrPolicy.permits(au, .Au, false, true))
+    assert(!ZdrPolicy.permits(au, .Au, true, false))
+
+    let local = ZdrPolicy.local_only()
+    assert(ZdrPolicy.permits(local, .LocalOnly, true, true))
+    assert(!ZdrPolicy.permits(local, .Au, true, true))
+
+    assert(DataResidency.from_str("au") == .Some(.Au))
+    assert(DataResidency.from_str("local_only") == .Some(.LocalOnly))
+    assert(DataResidency.from_str("mars") == .None)
+    assert(ErrorCategory.is_retryable(.RateLimit))
+    assert(ErrorCategory.is_retryable(.QuotaExhausted))
+    assert(!ErrorCategory.is_retryable(.PolicyDenied))
+    assert(!ErrorCategory.is_retryable(.Auth))
+    let states: Vec<HealthState> = [.Healthy, .Degraded, .Unhealthy, .Draining]
+    assert(states.len() == 4u64)
+}
+
+test "generic IR serialises to valid JSON and computes token totals" {
+    let msgs: Vec<Message> = [Message { role: .User, content: "ping" }]
+    let req = ChatRequest {
+        request_id: "req-1",
+        model: "model-x",
+        messages: msgs,
+        tools: Vec.new<ToolDefinition>(),
+        stream: true,
+        priority: .Interactive,
+        policy: ZdrPolicy.strict_au(),
+    }
+    let encoded: str = std.json.encode<ChatRequest>(req)
+    let decoded = std.json.decode<ChatRequest>(encoded)?
+    assert(decoded == req)
+
+    let usage = TokenUsage { input_tokens: 120u64, output_tokens: 30u64, cached_tokens: 80u64, reasoning_tokens: 10u64 }
+    assert(TokenUsage.total(usage) == 160u64)
+    assert(TokenUsage.total(TokenUsage.zero()) == 0u64)
+
+    let resp = ChatResponse {
+        request_id: "req-1",
+        provider: "matilda",
+        provider_kind: .MatildaAu,
+        provider_response_id: "resp-42",
+        model: "model-x",
+        content: "pong",
+        tool_calls: Vec.new<ToolCall>(),
+        usage,
+        ttft_ms: 42u64,
+        duration_ms: 100u64,
+        cache_hit: true,
+    }
+    let resp_json: str = std.json.encode<ChatResponse>(resp)
+    let resp_back = std.json.decode<ChatResponse>(resp_json)?
+    assert(resp_back == resp)
+
+    let ev = StreamEvent.Done { finish_reason: .Stop, usage }
+    let ev_json: str = std.json.encode<StreamEvent>(ev)
+    assert(ev_json.contains("Done"))
+}
+
+test "secret credential custody redacts Show and JSON and wipes bytes" {
+    let sample_val: str = build_probe_value("custody", "9941alpha")
+    let cred = SecretCredential.from_str("upstream-primary", sample_val)
+
+    let byte_len: u64 = SecretCredential.with_bytes<u64>(cred, { bs => bs.len() })
+    assert(byte_len == sample_val.len())
+    assert(SecretCredential.label(cred) == "upstream-primary")
+
+    let try_len: u64 = SecretCredential.with_bytes_try<u64>(cred, { bs => bs.len() })
+    assert(try_len == sample_val.len())
+
+    let shown: str = std.text.show(cred)
+    assert(shown.contains(REDACTED_VALUE))
+    assert(shown.contains("upstream-primary"))
+    assert(!shown.contains(sample_val))
+
+    let json_txt: str = SecretCredential.to_redacted_json(cred)
+    assert(json_txt.contains(REDACTED_VALUE))
+    assert(!json_txt.contains(sample_val))
+
+    SecretCredential.zeroize(mut cred)
+    let all_zero: bool = SecretCredential.with_bytes<bool>(cred, { bs =>
+        let ok = true
+        for b in bs {
+            if b != 0u8 { ok = false }
+        }
+        ok
+    })
+    assert(all_zero)
+    SecretCredential.wipe(move cred)
+}
+
+test "load_yaml parses all six providers with non-credential headers" {
+    let hdr_trace: str = build_probe_value("trace", "7712beta")
+    let yaml_doc: str =
+        "socket_path: /tmp/bp.sock\n"
+    yaml_doc.push("telltale_enabled: false\n")
+    yaml_doc.push("default_policy:\n  require_zero_retention: true\n  residency: au\n  allow_training: false\n")
+    yaml_doc.push("allowed_hosts:\n  - api.example.test\n")
+    yaml_doc.push("providers:\n")
+    yaml_doc.push("  - name: local-acp\n    kind: acp_stdio\n    command: /usr/bin/acp\n    args: [\"--stdio\"]\n    residency: local_only\n    zero_retention: true\n    no_training: true\n    fallbacks: [ollama-local]\n")
+    yaml_doc.push("  - name: gem\n    kind: gemini\n    endpoint: https://gem.example.test\n    cred_env: BP_GEM_CRED\n    headers:\n      x-client-trace: ${hdr_trace}\n")
+    yaml_doc.push("  - name: ant\n    kind: anthropic\n    endpoint: https://ant.example.test\n")
+    yaml_doc.push("  - name: oai\n    kind: openai_compat\n    endpoint: https://oai.example.test\n")
+    yaml_doc.push("  - name: matilda\n    kind: matilda_au\n    endpoint: https://matilda.example.test\n    residency: au\n    zero_retention: true\n    no_training: true\n")
+    yaml_doc.push("  - name: ollama-local\n    kind: ollama\n    endpoint: http://127.0.0.1:11434\n    residency: local_only\n")
+    yaml_doc.push("    rate_limit:\n")
+    push_yaml_kv(mut yaml_doc, "      ", "rpm", "120")
+    push_yaml_kv(mut yaml_doc, "      ", "tpm", "500000")
+    push_yaml_kv(mut yaml_doc, "      ", "max_concurrency", "4")
+    yaml_doc.push("    timeouts:\n")
+    push_yaml_kv(mut yaml_doc, "      ", "connect_ms", "1000")
+    push_yaml_kv(mut yaml_doc, "      ", "first_token_ms", "10000")
+    push_yaml_kv(mut yaml_doc, "      ", "request_ms", "60000")
+
+    let cfg = load_yaml(yaml_doc)?
+    assert(cfg.providers.len() == 6u64)
+    assert(cfg.default_policy.residency == .Au)
+    assert(cfg.default_policy.require_zero_retention)
+    assert(!cfg.telltale_enabled)
+    assert(cfg.providers[0].kind == .AcpStdio)
+    assert(cfg.providers[1].cred_env == .Some("BP_GEM_CRED"))
+    assert(cfg.providers[5].rate_limit.rpm == 120u64)
+    assert(cfg.providers[5].timeouts.connect_ms == 1_000u64)
+    assert(cfg.providers[5].timeouts.first_token_ms == 10_000u64)
+    assert(cfg.providers[5].timeouts.request_ms == 60_000u64)
+
+    // Non-credential header values must still be redacted in Show and JSON output.
+    let shown: str = std.text.show(cfg)
+    assert(shown.contains(REDACTED_VALUE))
+    assert(shown.contains("x-client-trace"))
+    assert(!shown.contains(hdr_trace))
+
+    let enc: str = std.json.encode<GatewayConfig>(cfg)
+    assert(enc.contains(REDACTED_VALUE))
+    assert(enc.contains("x-client-trace"))
+    assert(!enc.contains(hdr_trace))
+    let enc_bytes: Vec<u8> = std.bytes.of_str(enc)
+    let cur = std.json.Cursor.new(enc_bytes.view_of())
+    let p_cur = cur.field("providers")?
+    let p_kind = p_cur.kind()?
+    assert(p_kind == .Array)
+}
+
+test "security regression: credential-bearing header names are rejected case-insensitively" {
+    let forbidden: Vec<str> = [
+        "authorization",
+        "Authorization",
+        "AUTHORIZATION",
+        " Authorization ",
+        "x-api-key",
+        "X-API-Key",
+        "X-Api-Key",
+        "proxy-authorization",
+        "Proxy-Authorization",
+        "cookie",
+        "Cookie",
+        "COOKIE",
+        "x-auth-token",
+        "X-Auth-Token",
+        "X-AUTH-TOKEN",
+    ]
+    let sample_hdr_val: str = build_probe_value("probe", "8823gamma")
+    for hdr in forbidden {
+        assert(is_credential_header_name(hdr))
+        let p = sample_provider("p-sec", .OpenAiCompat)
+        p.headers.insert(hdr.clone(), sample_hdr_val.clone())
+        let rejected: bool = try {
+            validate_provider(p)?
+            false
+        } catch {
+            ConfigError.CredentialHeaderForbidden { .. } => true,
+            _ => false,
+        }
+        assert(rejected)
+
+        let yaml_in: str = "providers:\n  - name: bad\n    kind: anthropic\n    endpoint: https://example.test\n    headers:\n      \"${hdr}\": \"${sample_hdr_val}\"\n"
+        let yaml_rejected: bool = try {
+            let _ = load_yaml(yaml_in)?
+            false
+        } catch {
+            ConfigError.CredentialHeaderForbidden { .. } => true,
+            _ => false,
+        }
+        assert(yaml_rejected)
+    }
+}
+
+test "security regression: Show and Json never leak raw header values even if unvalidated" {
+    let probe_val: str = build_probe_value("neverleak", "5509delta")
+    let p = sample_provider("unvalidated", .Gemini)
+    p.headers.insert("Authorization", probe_val.clone())
+    p.headers.insert("x-custom-meta", probe_val.clone())
+
+    let p_shown: str = std.text.show(p)
+    assert(p_shown.contains(REDACTED_VALUE))
+    assert(!p_shown.contains(probe_val))
+
+    let p_json: str = std.json.encode<ProviderProfile>(p)
+    assert(p_json.contains(REDACTED_VALUE))
+    assert(!p_json.contains(probe_val))
+
+    let cfg = GatewayConfig {
+        default_policy: ZdrPolicy.default(),
+        allowed_hosts: Vec.new<str>(),
+        providers: [p],
+    }
+    assert(!std.text.show(cfg).contains(probe_val))
+    assert(!std.json.encode<GatewayConfig>(cfg).contains(probe_val))
+}
+
+test "validation rejects duplicate providers, unknown fallbacks, crlf, and bad yaml" {
+    let dup_yaml: str =
+        "providers:\n  - name: a\n    kind: ollama\n    endpoint: http://127.0.0.1:11434\n  - name: a\n    kind: ollama\n    endpoint: http://127.0.0.1:11434\n"
+    let dup_err: bool = try { let _ = load_yaml(dup_yaml)?; false } catch { ConfigError.DuplicateProvider { .. } => true, _ => false }
+    assert(dup_err)
+
+    let fb_yaml: str =
+        "providers:\n  - name: a\n    kind: ollama\n    endpoint: http://127.0.0.1:11434\n    fallbacks: [missing]\n"
+    let fb_err: bool = try { let _ = load_yaml(fb_yaml)?; false } catch { ConfigError.UnknownFallback { .. } => true, _ => false }
+    assert(fb_err)
+
+    let empty_yaml: str = "providers: []\n"
+    let empty_err: bool = try { let _ = load_yaml(empty_yaml)?; false } catch { ConfigError.NoProviders => true, _ => false }
+    assert(empty_err)
+
+    let dup_key_yaml: str =
+        "providers:\n  - name: a\n    kind: ollama\n    kind: gemini\n    endpoint: http://127.0.0.1:11434\n"
+    let dup_key_err: bool = try { let _ = load_yaml(dup_key_yaml)?; false } catch { ConfigError.YamlParse { .. } => true, _ => false }
+    assert(dup_key_err)
+
+    let p = sample_provider("crlf", .Ollama)
+    p.headers.insert("x-note", "ok\r\ninjected: bad")
+    let crlf_err: bool = try { validate_provider(p)?; false } catch { ConfigError.InvalidValue { .. } => true, _ => false }
+    assert(crlf_err)
+
+    let acp_missing = sample_provider("acp-bad", .AcpStdio)
+    acp_missing.command = ""
+    let cmd_err: bool = try { validate_provider(acp_missing)?; false } catch { ConfigError.InvalidSchema { .. } => true, _ => false }
+    assert(cmd_err)
+}
+
+test "load_yaml_file and resolve_credential work with deterministic test layers" {
+    let yaml_src: str =
+        "providers:\n  - name: local\n    kind: ollama\n    endpoint: http://127.0.0.1:11434\n    cred_env: BP_TEST_CRED\n"
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.write_text("/cfg/bloodpool.yaml", yaml_src)?
+        let cfg = load_yaml_file("/cfg/bloodpool.yaml")?
+        assert(cfg.providers.len() == 1u64)
+
+        let synthetic: str = build_probe_value("env", "3141pi")
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("BP_TEST_CRED", synthetic)
+            let .Some(cred) = resolve_credential(cfg.providers[0])? else {
+                assert(false)
+                return
+            }
+            assert(SecretCredential.with_bytes<u64>(cred, { bs => bs.len() }) == synthetic.len())
+            assert(!std.text.show(cred).contains(synthetic))
+            SecretCredential.wipe(move cred)
+        }
+    }
+}

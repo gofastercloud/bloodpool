@@ -1,0 +1,442 @@
+/// Provider profiles, gateway configuration, YAML loader (`pkg/yaml`),
+/// `std.crypto.Secret` credential custody, and redacted Show/Json serialisation.
+namespace bloodpool.model
+
+/// Placeholder emitted in place of any redacted secret or header value.
+pub const REDACTED_VALUE: str = "[REDACTED]"
+
+/// Errors raised when parsing, validating, or loading gateway configuration.
+@derive(Eq, Show)
+pub enum ConfigError {
+    YamlParse { message: str },
+    InvalidSchema { field: str, message: str },
+    InvalidValue { field: str, value: str, message: str },
+    CredentialHeaderForbidden { provider: str, header: str },
+    DuplicateProvider { name: str },
+    UnknownFallback { provider: str, fallback: str },
+    NoProviders,
+    MissingCredential { provider: str, env_var: str },
+    IoError { message: str },
+}
+
+/// Linear credential custody wrapper backed by `std.crypto.Secret<Vec<u8>>`.
+/// Never leaks raw bytes via `Show` or JSON serialisation.
+pub linear struct SecretCredential {
+    priv inner: std.crypto.Secret<Vec<u8>>,
+    priv label: str,
+}
+
+/// Wraps owned credential bytes in a linear `std.crypto.Secret`.
+pub fn SecretCredential.new(label: str, move bytes: Vec<u8>) -> SecretCredential {
+    SecretCredential { inner: std.crypto.Secret.new<Vec<u8>>(move bytes), label: label.clone() }
+}
+
+/// Copies UTF-8 credential text into a wiped linear `SecretCredential`.
+pub fn SecretCredential.from_str(label: str, value: str) -> SecretCredential {
+    SecretCredential.new(label, std.bytes.of_str(value))
+}
+
+/// Borrows the non-sensitive label identifying this credential.
+pub fn SecretCredential.label(c: SecretCredential) -> view str { c.label }
+
+/// Borrows the raw credential bytes only for the duration of `f`.
+pub fn SecretCredential.with_bytes<R: ?Discard>(c: SecretCredential, f: |[u8]| -> R from { f }) -> R {
+    std.crypto.Secret.with_bytes<Vec<u8>, R>(c.inner, f)
+}
+
+/// Fallible variant of [[SecretCredential.with_bytes]].
+@inline
+pub fn SecretCredential.with_bytes_try<R: ?Discard>(
+    c: SecretCredential,
+    f: |[u8]| -> R from { f } fails E,
+) -> R fails E {
+    std.crypto.Secret.with_bytes_try<Vec<u8>, R>(c.inner, f)?
+}
+
+/// Zeroises the secret buffer in place while retaining the linear handle.
+pub fn SecretCredential.zeroize(mut c: SecretCredential) { std.crypto.Secret.zeroize<Vec<u8>>(mut c.inner) }
+
+/// Wipes the underlying memory and consumes the linear credential handle.
+pub fn SecretCredential.wipe(move c: SecretCredential) {
+    let SecretCredential { inner, label: _ } = move c
+    std.crypto.Secret.wipe<Vec<u8>>(move inner)
+}
+
+/// Emits a redacted representation for diagnostic formatting.
+pub fn SecretCredential.to_redacted_json(c: SecretCredential) -> str {
+    "{\"label\":${std.json.encode<str>(c.label)},\"value\":\"${REDACTED_VALUE}\"}"
+}
+
+impl std.Show for SecretCredential {
+    fn show(x: SecretCredential, mut s: str) { s.push("SecretCredential(${x.label}: ${REDACTED_VALUE})") }
+}
+
+/// Per-provider rate-limiting and concurrency configuration.
+@derive(Copy, Eq, Show, std.Json)
+pub struct RateLimitConfig {
+    pub rpm: u64 = 60,
+    pub tpm: u64 = 100_000,
+    pub max_concurrency: u64 = 8,
+}
+
+/// Per-provider finite timeout configuration in milliseconds.
+@derive(Copy, Eq, Show, std.Json)
+pub struct TimeoutConfig {
+    pub connect_ms: u64 = 5_000,
+    pub first_token_ms: u64 = 30_000,
+    pub request_ms: u64 = 120_000,
+}
+
+/// Provider configuration profile.
+/// Deliberately does NOT derive `Show` or `std.Json`: custom implementations redact
+/// every value in `headers` so credentials can never leak through logs or serialisation.
+pub struct ProviderProfile {
+    pub name: str,
+    pub kind: ProviderKind,
+    pub endpoint: str = "",
+    pub command: str = "",
+    pub args: Vec<str>,
+    pub model: str = "",
+    pub cred_env: Option<str> = .None,
+    pub headers: Map<str, str>,
+    pub residency: DataResidency = .Any,
+    pub zero_retention: bool = false,
+    pub no_training: bool = false,
+    pub priority: u64 = 0,
+    pub fallbacks: Vec<str>,
+    pub enabled: bool = true,
+    pub rate_limit: RateLimitConfig,
+    pub timeouts: TimeoutConfig,
+}
+
+/// Gateway configuration loaded from YAML.
+/// Deliberately does NOT derive `Show` or `std.Json` so nested provider headers are
+/// always redacted during formatting and JSON serialisation.
+pub struct GatewayConfig {
+    pub socket_path: str = "",
+    pub telltale_uds: Option<str> = .None,
+    pub telltale_enabled: bool = true,
+    pub default_policy: ZdrPolicy,
+    pub allowed_hosts: Vec<str>,
+    pub max_body_bytes: u64 = 4_194_304,
+    pub max_pool_sessions: u64 = 16,
+    pub providers: Vec<ProviderProfile>,
+}
+
+priv fn normalise_header_name(s: str) -> str {
+    let trimmed: str = s.trim()
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0..trimmed.len() {
+        let b: u8 = trimmed.byte(i)
+        out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    out.to_str() catch { _ => trimmed.clone() }
+}
+
+/// Returns `true` if `name` is a forbidden credential-bearing HTTP header (case-insensitive).
+pub fn is_credential_header_name(name: str) -> bool {
+    let norm: str = normalise_header_name(name)
+    norm == "authorization" || norm == "x-api-key" || norm == "proxy-authorization"
+        || norm == "cookie" || norm == "x-auth-token"
+}
+
+priv fn has_crlf(s: str) -> bool {
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 10u8 || b == 13u8 { return true }
+    }
+    false
+}
+
+priv fn show_redacted_headers(headers: Map<str, str>, mut s: str) {
+    s.push("{")
+    let ks = headers.keys_view()
+    for i in 0..ks.len() {
+        if i > 0u64 { s.push(", ") }
+        std.Show.show(ks[i], mut s)
+        s.push(": ${REDACTED_VALUE}")
+    }
+    s.push("}")
+}
+
+priv fn put_json_field<T: std.Json>(mut out: [u8], mut at: u64, first: bool, name: str, val: T) {
+    if !first { std.json.put(mut out, mut at, ",") }
+    std.Json.to_json(name, mut out, mut at)
+    std.json.put(mut out, mut at, ":")
+    std.Json.to_json(val, mut out, mut at)
+}
+
+priv fn put_json_redacted_headers(headers: Map<str, str>, mut out: [u8], mut at: u64) {
+    std.json.put(mut out, mut at, ",\"headers\":{")
+    let ks = headers.keys_view()
+    for i in 0..ks.len() {
+        if i > 0u64 { std.json.put(mut out, mut at, ",") }
+        std.Json.to_json(ks[i], mut out, mut at)
+        std.json.put(mut out, mut at, ":")
+        std.Json.to_json(REDACTED_VALUE, mut out, mut at)
+    }
+    std.json.put(mut out, mut at, "}")
+}
+
+priv fn show_kv<T: std.Show>(mut s: str, sep: str, name: str, val: T) {
+    s.push("${sep}${name}: ")
+    std.Show.show(val, mut s)
+}
+
+impl std.Show for ProviderProfile {
+    fn show(p: ProviderProfile, mut s: str) {
+        s.push("ProviderProfile { ")
+        show_kv(mut s, "", "name", p.name)
+        s.push(", kind: ${p.kind}")
+        show_kv(mut s, ", ", "endpoint", p.endpoint)
+        show_kv(mut s, ", ", "command", p.command)
+        show_kv(mut s, ", ", "args", p.args)
+        show_kv(mut s, ", ", "model", p.model)
+        show_kv(mut s, ", ", "cred_env", p.cred_env)
+        s.push(", headers: ")
+        show_redacted_headers(p.headers, mut s)
+        s.push(", residency: ${p.residency}, zero_retention: ${p.zero_retention}, no_training: ${p.no_training}, priority: ${p.priority}")
+        show_kv(mut s, ", ", "fallbacks", p.fallbacks)
+        s.push(", enabled: ${p.enabled}, rate_limit: ${p.rate_limit}, timeouts: ${p.timeouts} }")
+    }
+}
+
+impl std.Json for ProviderProfile {
+    fn to_json(p: ProviderProfile, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        put_json_field(mut out, mut at, true, "name", p.name)
+        put_json_field(mut out, mut at, false, "kind", p.kind)
+        put_json_field(mut out, mut at, false, "endpoint", p.endpoint)
+        put_json_field(mut out, mut at, false, "command", p.command)
+        put_json_field(mut out, mut at, false, "args", p.args)
+        put_json_field(mut out, mut at, false, "model", p.model)
+        put_json_field(mut out, mut at, false, "cred_env", p.cred_env)
+        put_json_redacted_headers(p.headers, mut out, mut at)
+        put_json_field(mut out, mut at, false, "residency", p.residency)
+        put_json_field(mut out, mut at, false, "zero_retention", p.zero_retention)
+        put_json_field(mut out, mut at, false, "no_training", p.no_training)
+        put_json_field(mut out, mut at, false, "priority", p.priority)
+        put_json_field(mut out, mut at, false, "fallbacks", p.fallbacks)
+        put_json_field(mut out, mut at, false, "enabled", p.enabled)
+        put_json_field(mut out, mut at, false, "rate_limit", p.rate_limit)
+        put_json_field(mut out, mut at, false, "timeouts", p.timeouts)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(_b: [u8], mut at: u64) -> ProviderProfile fails { std.json.Bad } { fail std.json.Bad { at, field: .None, expected: "ProviderProfile (use load_yaml)", found: .Other } }
+    fn from_json_at(_b: [u8], mut at: u64, _d: u64) -> ProviderProfile fails { std.json.Bad } { fail std.json.Bad { at, field: .None, expected: "ProviderProfile (use load_yaml)", found: .Other } }
+    fn absent() -> ProviderProfile fails { std.json.Bad } { fail std.json.Bad { at: 0u64, field: .None, expected: "ProviderProfile (use load_yaml)", found: .Missing } }
+}
+
+impl std.Show for GatewayConfig {
+    fn show(c: GatewayConfig, mut s: str) {
+        s.push("GatewayConfig { ")
+        show_kv(mut s, "", "socket_path", c.socket_path)
+        show_kv(mut s, ", ", "telltale_uds", c.telltale_uds)
+        s.push(", telltale_enabled: ${c.telltale_enabled}, default_policy: ${c.default_policy}")
+        show_kv(mut s, ", ", "allowed_hosts", c.allowed_hosts)
+        s.push(", max_body_bytes: ${c.max_body_bytes}, max_pool_sessions: ${c.max_pool_sessions}")
+        show_kv(mut s, ", ", "providers", c.providers)
+        s.push(" }")
+    }
+}
+
+impl std.Json for GatewayConfig {
+    fn to_json(c: GatewayConfig, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        put_json_field(mut out, mut at, true, "socket_path", c.socket_path)
+        put_json_field(mut out, mut at, false, "telltale_uds", c.telltale_uds)
+        put_json_field(mut out, mut at, false, "telltale_enabled", c.telltale_enabled)
+        put_json_field(mut out, mut at, false, "default_policy", c.default_policy)
+        put_json_field(mut out, mut at, false, "allowed_hosts", c.allowed_hosts)
+        put_json_field(mut out, mut at, false, "max_body_bytes", c.max_body_bytes)
+        put_json_field(mut out, mut at, false, "max_pool_sessions", c.max_pool_sessions)
+        put_json_field(mut out, mut at, false, "providers", c.providers)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(_b: [u8], mut at: u64) -> GatewayConfig fails { std.json.Bad } { fail std.json.Bad { at, field: .None, expected: "GatewayConfig (use load_yaml)", found: .Other } }
+    fn from_json_at(_b: [u8], mut at: u64, _d: u64) -> GatewayConfig fails { std.json.Bad } { fail std.json.Bad { at, field: .None, expected: "GatewayConfig (use load_yaml)", found: .Other } }
+    fn absent() -> GatewayConfig fails { std.json.Bad } { fail std.json.Bad { at: 0u64, field: .None, expected: "GatewayConfig (use load_yaml)", found: .Missing } }
+}
+
+/// Validates a single [[ProviderProfile]], rejecting credential-bearing and malformed headers.
+pub fn validate_provider(p: ProviderProfile) fails { ConfigError } {
+    if p.name.trim().is_empty() { fail .InvalidSchema { field: "provider.name", message: "provider name must not be empty" } }
+    if ProviderKind.is_http(p.kind) && p.endpoint.trim().is_empty() { fail .InvalidSchema { field: "provider.endpoint", message: "HTTP provider '${p.name}' requires an endpoint" } }
+    if p.kind == .AcpStdio && p.command.trim().is_empty() { fail .InvalidSchema { field: "provider.command", message: "acp_stdio provider '${p.name}' requires a command" } }
+    if p.rate_limit.max_concurrency == 0u64 { fail .InvalidValue { field: "rate_limit.max_concurrency", value: "0", message: "must be >= 1" } }
+    if p.timeouts.request_ms == 0u64 { fail .InvalidValue { field: "timeouts.request_ms", value: "0", message: "must be >= 1" } }
+    let ks = p.headers.keys_view()
+    for i in 0..ks.len() {
+        let hdr_name = ks[i]
+        if hdr_name.trim().is_empty() || has_crlf(hdr_name) { fail .InvalidValue { field: "provider.headers", value: hdr_name.clone(), message: "invalid header name" } }
+        if is_credential_header_name(hdr_name) { fail .CredentialHeaderForbidden { provider: p.name.clone(), header: hdr_name.clone() } }
+        if p.headers.get_view(hdr_name) is .Some(hdr_val) && has_crlf(hdr_val) { fail .InvalidValue { field: "provider.headers", value: hdr_name.clone(), message: "header value must not contain CR/LF" } }
+    }
+}
+
+/// Validates a full [[GatewayConfig]] including provider uniqueness and fallback references.
+pub fn validate_config(cfg: GatewayConfig) fails { ConfigError } {
+    if cfg.providers.is_empty() { fail .NoProviders }
+    if cfg.max_body_bytes == 0u64 { fail .InvalidValue { field: "max_body_bytes", value: "0", message: "must be >= 1" } }
+    if cfg.max_pool_sessions == 0u64 { fail .InvalidValue { field: "max_pool_sessions", value: "0", message: "must be >= 1" } }
+    let seen: Set<str> = Set.new<str>()
+    for p in cfg.providers {
+        if !seen.insert(p.name.clone()) { fail .DuplicateProvider { name: p.name.clone() } }
+        validate_provider(p)?
+    }
+    for p in cfg.providers {
+        for fb in p.fallbacks {
+            if !seen.contains(fb) { fail .UnknownFallback { provider: p.name.clone(), fallback: fb.clone() } }
+        }
+    }
+}
+
+priv fn yaml_str_opt(doc: yaml.Doc, map_id: yaml.NodeId, k: str) -> Option<str> {
+    let .Some(nid) = doc.get(map_id, k) else { return .None }
+    if doc.is_null(nid) { .None } else { doc.as_str(nid) }
+}
+
+priv fn yaml_bool_or(doc: yaml.Doc, map_id: yaml.NodeId, k: str, fallback: bool) -> bool fails { ConfigError } {
+    let .Some(nid) = doc.get(map_id, k) else { return fallback }
+    let .Some(v) = doc.as_bool(nid) else {
+        fail .InvalidValue { field: k.clone(), value: doc.as_str(nid) ?? "", message: "expected boolean" }
+    }
+    v
+}
+
+priv fn yaml_u64_or(doc: yaml.Doc, map_id: yaml.NodeId, k: str, fallback: u64) -> u64 fails { ConfigError } {
+    let .Some(nid) = doc.get(map_id, k) else { return fallback }
+    let .Some(v) = doc.as_u64(nid) else {
+        fail .InvalidValue { field: k.clone(), value: doc.as_str(nid) ?? "", message: "expected unsigned integer" }
+    }
+    v
+}
+
+priv fn yaml_str_vec(doc: yaml.Doc, map_id: yaml.NodeId, k: str) -> Vec<str> fails { ConfigError } {
+    let out: Vec<str> = Vec.new<str>()
+    let .Some(nid) = doc.get(map_id, k) else { return out }
+    if doc.kind(nid) != .Seq { fail .InvalidSchema { field: k.clone(), message: "expected sequence of strings" } }
+    for i in 0..doc.child_count(nid) {
+        let .Some(elem) = doc.at(nid, i) else { continue }
+        let .Some(val) = doc.as_str(elem) else { fail .InvalidValue { field: k.clone(), value: "", message: "sequence elements must be strings" } }
+        out.push(move val)
+    }
+    out
+}
+
+priv fn yaml_str_map(doc: yaml.Doc, map_id: yaml.NodeId, k: str) -> Map<str, str> fails { ConfigError } {
+    let out: Map<str, str> = Map.new<str, str>()
+    let .Some(nid) = doc.get(map_id, k) else { return out }
+    if doc.kind(nid) != .Map { fail .InvalidSchema { field: k.clone(), message: "expected mapping of string headers" } }
+    for i in 0..doc.pair_count(nid) {
+        let .Some(kn) = doc.at(nid, i * 2u64) else { continue }
+        let .Some(vn) = doc.at(nid, i * 2u64 + 1u64) else { continue }
+        let .Some(mk) = doc.as_str(kn) else { fail .InvalidValue { field: k.clone(), value: "", message: "header name must be a string" } }
+        let .Some(mv) = doc.as_str(vn) else { fail .InvalidValue { field: k.clone(), value: mk.clone(), message: "header value must be a string" } }
+        out.insert(move mk, move mv)
+    }
+    out
+}
+
+priv fn parse_residency_field(doc: yaml.Doc, map_id: yaml.NodeId, k: str) -> DataResidency fails { ConfigError } {
+    let .Some(raw) = yaml_str_opt(doc, map_id, k) else { return .Any }
+    let .Some(parsed) = DataResidency.from_str(raw) else {
+        fail .InvalidValue { field: k.clone(), value: raw, message: "unknown residency policy" }
+    }
+    parsed
+}
+
+priv fn yaml_map_child(doc: yaml.Doc, parent: yaml.NodeId, k: str) -> Option<yaml.NodeId> fails { ConfigError } {
+    let .Some(nid) = doc.get(parent, k) else { return .None }
+    if doc.kind(nid) != .Map { fail .InvalidSchema { field: k.clone(), message: "expected mapping" } }
+    .Some(nid)
+}
+
+priv fn parse_policy(doc: yaml.Doc, root_id: yaml.NodeId) -> ZdrPolicy fails { ConfigError } {
+    let .Some(pid) = yaml_map_child(doc, root_id, "default_policy")? else { return ZdrPolicy.default() }
+    ZdrPolicy {
+        require_zero_retention: yaml_bool_or(doc, pid, "require_zero_retention", false)?,
+        residency: parse_residency_field(doc, pid, "residency")?,
+        allow_training: yaml_bool_or(doc, pid, "allow_training", false)?,
+        allow_fallback_cross_region: yaml_bool_or(doc, pid, "allow_fallback_cross_region", false)?,
+    }
+}
+
+priv fn parse_rate_limit(doc: yaml.Doc, pid: yaml.NodeId) -> RateLimitConfig fails { ConfigError } {
+    let .Some(nid) = yaml_map_child(doc, pid, "rate_limit")? else { return RateLimitConfig {} }
+    RateLimitConfig { rpm: yaml_u64_or(doc, nid, "rpm", 60u64)?, tpm: yaml_u64_or(doc, nid, "tpm", 100_000u64)?, max_concurrency: yaml_u64_or(doc, nid, "max_concurrency", 8u64)? }
+}
+
+priv fn parse_timeouts(doc: yaml.Doc, pid: yaml.NodeId) -> TimeoutConfig fails { ConfigError } {
+    let .Some(nid) = yaml_map_child(doc, pid, "timeouts")? else { return TimeoutConfig {} }
+    TimeoutConfig { connect_ms: yaml_u64_or(doc, nid, "connect_ms", 5_000u64)?, first_token_ms: yaml_u64_or(doc, nid, "first_token_ms", 30_000u64)?, request_ms: yaml_u64_or(doc, nid, "request_ms", 120_000u64)? }
+}
+
+priv fn parse_provider(doc: yaml.Doc, pid: yaml.NodeId) -> ProviderProfile fails { ConfigError } {
+    if doc.kind(pid) != .Map { fail .InvalidSchema { field: "providers[]", message: "provider entry must be a mapping" } }
+    let name: str = yaml_str_opt(doc, pid, "name") ?? ""
+    let .Some(kind_raw) = yaml_str_opt(doc, pid, "kind") else { fail .InvalidSchema { field: "provider.kind", message: "provider '${name}' missing kind" } }
+    let .Some(kind) = ProviderKind.from_str(kind_raw) else { fail .InvalidValue { field: "provider.kind", value: kind_raw, message: "unsupported provider kind" } }
+    let cred_env = yaml_str_opt(doc, pid, "cred_env")
+    ProviderProfile {
+        name, kind,
+        endpoint: yaml_str_opt(doc, pid, "endpoint") ?? "",
+        command: yaml_str_opt(doc, pid, "command") ?? "",
+        args: yaml_str_vec(doc, pid, "args")?,
+        model: yaml_str_opt(doc, pid, "model") ?? "",
+        cred_env: if cred_env.is_some() { cred_env } else { yaml_str_opt(doc, pid, "api_key_env") },
+        headers: yaml_str_map(doc, pid, "headers")?,
+        residency: parse_residency_field(doc, pid, "residency")?,
+        zero_retention: yaml_bool_or(doc, pid, "zero_retention", false)?,
+        no_training: yaml_bool_or(doc, pid, "no_training", false)?,
+        priority: yaml_u64_or(doc, pid, "priority", 0u64)?,
+        fallbacks: yaml_str_vec(doc, pid, "fallbacks")?,
+        enabled: yaml_bool_or(doc, pid, "enabled", true)?,
+        rate_limit: parse_rate_limit(doc, pid)?,
+        timeouts: parse_timeouts(doc, pid)?,
+    }
+}
+
+/// Parses and validates a [[GatewayConfig]] from YAML 1.2.2 text using strict `pkg/yaml` limits.
+pub fn load_yaml(input: str) -> GatewayConfig fails { ConfigError } {
+    let opts = yaml.Options { max_depth: 32u64, max_nodes: 16_384u64, max_alias_expansions: 64u64, max_decoded_bytes: 1_048_576u64, max_input_bytes: 1_048_576u64, allow_duplicate_keys: false, validate_aliases: true, hash_seed: 0u64 }
+    let doc = yaml.parse_with(input, opts) catch { e => fail .YamlParse { message: std.text.show(e) } }
+    let .Some(root) = doc.root_id() else { fail .InvalidSchema { field: "root", message: "empty YAML document" } }
+    if doc.kind(root) != .Map { fail .InvalidSchema { field: "root", message: "top-level YAML document must be a mapping" } }
+    let .Some(plist) = doc.get(root, "providers") else { fail .NoProviders }
+    if doc.kind(plist) != .Seq { fail .InvalidSchema { field: "providers", message: "providers must be a sequence" } }
+    let providers: Vec<ProviderProfile> = Vec.new<ProviderProfile>()
+    for i in 0..doc.child_count(plist) {
+        let .Some(pnode) = doc.at(plist, i) else { continue }
+        providers.push(parse_provider(doc, pnode)?)
+    }
+    let cfg = GatewayConfig {
+        socket_path: yaml_str_opt(doc, root, "socket_path") ?? "",
+        telltale_uds: yaml_str_opt(doc, root, "telltale_uds"),
+        telltale_enabled: yaml_bool_or(doc, root, "telltale_enabled", true)?,
+        default_policy: parse_policy(doc, root)?,
+        allowed_hosts: yaml_str_vec(doc, root, "allowed_hosts")?,
+        max_body_bytes: yaml_u64_or(doc, root, "max_body_bytes", 4_194_304u64)?,
+        max_pool_sessions: yaml_u64_or(doc, root, "max_pool_sessions", 16u64)?,
+        providers,
+    }
+    validate_config(cfg)?
+    cfg
+}
+
+/// Loads, parses, and validates a [[GatewayConfig]] from a filesystem YAML file.
+pub fn load_yaml_file(path: str) -> GatewayConfig needs { std.sys.Fs } fails { ConfigError } {
+    let text: str = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail .IoError { message: "failed to read config file '${path}'" },
+        std.Malformed { .. } => fail .IoError { message: "config file '${path}' is not valid UTF-8" },
+    }
+    load_yaml(text)?
+}
+
+/// Reads the provider's configured environment variable into a wiped linear [[SecretCredential]].
+pub fn resolve_credential(p: ProviderProfile) -> Option<SecretCredential> needs { std.sys.Env } fails { ConfigError } {
+    let .Some(env_name) = p.cred_env else { return .None }
+    let .Some(raw_val) = std.sys.Env.var(env_name) else { fail .MissingCredential { provider: p.name.clone(), env_var: env_name.clone() } }
+    if raw_val.is_empty() { fail .MissingCredential { provider: p.name.clone(), env_var: env_name.clone() } }
+    .Some(SecretCredential.from_str(p.name, raw_val))
+}
