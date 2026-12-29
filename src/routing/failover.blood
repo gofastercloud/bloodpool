@@ -1,0 +1,473 @@
+/// Per-provider circuit breaker, quota-exhaustion classifier (429/529/rolling-window),
+/// and deterministic `primary -> fallback` failover router built on [[Pacer]].
+namespace bloodpool.routing
+
+/// Circuit breaker operational state for a single provider.
+@derive(Copy, Eq, Show, std.Json)
+pub enum BreakerState { Closed, Open, HalfOpen }
+
+/// Configuration for per-provider circuit breaking and rolling-window quota detection.
+@derive(Copy, Eq, Show)
+pub struct BreakerConfig {
+    pub failure_threshold: u64 = 3, pub half_open_max_probes: u64 = 1, pub half_open_successes: u64 = 2,
+    pub cooldown_ns: u64 = 30_000_000_000, pub rolling_window_ns: u64 = 60_000_000_000,
+    pub quota_window_threshold: u64 = 3, pub quota_cooldown_ns: u64 = 300_000_000_000,
+}
+
+/// Returns the default [[BreakerConfig]].
+pub fn BreakerConfig.default() -> BreakerConfig {
+    BreakerConfig {
+        failure_threshold: 3u64, half_open_max_probes: 1u64, half_open_successes: 2u64,
+        cooldown_ns: 30_000_000_000u64, rolling_window_ns: 60_000_000_000u64,
+        quota_window_threshold: 3u64, quota_cooldown_ns: 300_000_000_000u64,
+    }
+}
+
+/// Errors raised when constructing or querying a [[FailoverRouter]].
+@derive(Eq, Show)
+pub enum RoutingError {
+    InvalidBreakerConfig { field: str },
+    PacingFailed { err: PacingError },
+    UnknownProvider { provider: str },
+    NoEligibleProvider { primary: str, attempted: u64 },
+    AllProvidersExhausted { primary: str, retry_after_ns: Option<u64>, attempted: u64 },
+}
+
+/// Validates [[BreakerConfig]] invariants so a provider can never wedge permanently in `HalfOpen`.
+pub fn BreakerConfig.validate(cfg: BreakerConfig) fails { RoutingError } {
+    if cfg.failure_threshold == 0u64 { fail .InvalidBreakerConfig { field: "failure_threshold" } }
+    if cfg.half_open_max_probes == 0u64 { fail .InvalidBreakerConfig { field: "half_open_max_probes" } }
+    if cfg.half_open_successes == 0u64 { fail .InvalidBreakerConfig { field: "half_open_successes" } }
+    if cfg.cooldown_ns == 0u64 { fail .InvalidBreakerConfig { field: "cooldown_ns" } }
+    if cfg.rolling_window_ns == 0u64 { fail .InvalidBreakerConfig { field: "rolling_window_ns" } }
+    if cfg.quota_window_threshold == 0u64 { fail .InvalidBreakerConfig { field: "quota_window_threshold" } }
+    if cfg.quota_cooldown_ns == 0u64 { fail .InvalidBreakerConfig { field: "quota_cooldown_ns" } }
+}
+
+/// Input describing an upstream provider failure for classification and breaker accounting.
+@derive(Eq, Show)
+pub struct ProviderFailureInput {
+    pub status_code: Option<u16> = .None, pub error_category: Option<bloodpool.model.ErrorCategory> = .None,
+    pub message: str = "", pub retry_after_ns: Option<u64> = .None,
+}
+
+/// Reason a candidate provider in the `primary -> fallback` chain was skipped.
+@derive(Copy, Eq, Show, std.Json)
+pub enum SkipReason { Disabled, PolicyDenied, CrossRegionDenied, CircuitOpen, HalfOpenFull, Paced, Duplicate, Missing }
+
+/// Diagnostic entry for a candidate provider skipped while planning a route.
+@derive(Eq, Show, std.Json)
+pub struct SkippedProvider { pub provider: str, pub reason: SkipReason, pub retry_after_ns: Option<u64> }
+
+/// Deterministic routing selection emitted by [[FailoverRouter.route]].
+@derive(Eq, Show, std.Json)
+pub struct RouteDecision {
+    pub provider: str, pub primary: str, pub is_fallback: bool, pub is_probe: bool, pub skipped: Vec<SkippedProvider>,
+}
+
+/// Outcome returned by [[FailoverRouter.record_failure]] after updating breaker and AIMD state.
+@derive(Eq, Show, std.Json)
+pub struct ProviderFailureOutcome {
+    pub provider: str, pub category: bloodpool.model.ErrorCategory, pub rolling_window_tripped: bool,
+    pub breaker_state: BreakerState, pub retry_after_ns: Option<u64>, pub aimd_factor_bps: u64,
+}
+
+/// Diagnostic snapshot combining circuit breaker, rolling window, failover, and pacing state.
+@derive(Eq, Show, std.Json)
+pub struct ProviderRouteStatus {
+    pub provider: str, pub enabled: bool, pub breaker_state: BreakerState,
+    pub consecutive_failures: u64, pub rolling_pressure_events: u64, pub quota_trips: u64, pub breaker_trips: u64,
+    pub half_open_in_flight: u64, pub half_open_successes: u64, pub failovers_from: u64, pub failovers_to: u64,
+    pub pacing: ProviderPacingSnapshot,
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    out.to_str() catch { _ => s.clone() }
+}
+
+priv fn contains_ascii(haystack: str, needle: str) -> bool {
+    let hlen: u64 = haystack.len()
+    let nlen: u64 = needle.len()
+    if nlen == 0u64 { return true }
+    if nlen > hlen { return false }
+    for i in 0..(hlen - nlen + 1u64) {
+        let matched: bool = true
+        for j in 0..nlen {
+            if haystack.byte(i + j) != needle.byte(j) { matched = false; break }
+        }
+        if matched { return true }
+    }
+    false
+}
+
+/// Inspects an error message for quota or billing exhaustion wording.
+/// MUST be gated strictly on pressure HTTP statuses (`429`, `529`, `403`) or explicit
+/// quota/rate-limit error categories — never on `400`/`401`/`404`/`422` client errors.
+priv fn message_indicates_quota_exhaustion(message: str) -> bool {
+    if message.is_empty() { return false }
+    let l: str = ascii_lower(message)
+    contains_ascii(l, "insufficient_quota") || contains_ascii(l, "exceeded your current quota")
+        || contains_ascii(l, "quota") || contains_ascii(l, "billing")
+        || contains_ascii(l, "credit balance") || contains_ascii(l, "credits exhausted")
+        || contains_ascii(l, "out of credits") || contains_ascii(l, "daily limit")
+        || contains_ascii(l, "monthly limit") || contains_ascii(l, "spend limit")
+        || contains_ascii(l, "resource_exhausted")
+}
+
+priv fn is_pressure_status(code: u16) -> bool { code == 429u16 || code == 529u16 || code == 403u16 }
+
+priv fn classify_status_code(code: u16, message: str) -> bloodpool.model.ErrorCategory {
+    match code {
+        429u16 => if message_indicates_quota_exhaustion(message) { .QuotaExhausted } else { .RateLimit },
+        529u16 => if message_indicates_quota_exhaustion(message) { .QuotaExhausted } else { .Overloaded },
+        403u16 => if message_indicates_quota_exhaustion(message) { .QuotaExhausted } else { .Auth },
+        // Client and auth errors MUST NEVER invoke quota message heuristics.
+        401u16 => .Auth,
+        400u16 | 404u16 | 422u16 => .InvalidRequest,
+        408u16 | 504u16 => .Timeout,
+        502u16 | 503u16 => .Unavailable,
+        _ => .ProviderError,
+    }
+}
+
+/// Classifies an upstream failure into a canonical [[bloodpool.model.ErrorCategory]].
+/// `message_indicates_quota_exhaustion` is strictly gated on HTTP `429`/`529`/`403` pressure
+/// statuses or explicit `RateLimit`/`Overloaded`/`QuotaExhausted` categories.
+pub fn classify_failure(input: ProviderFailureInput) -> bloodpool.model.ErrorCategory {
+    if input.error_category is .Some(cat) {
+        return match cat {
+            .QuotaExhausted => .QuotaExhausted,
+            .RateLimit => if message_indicates_quota_exhaustion(input.message) { .QuotaExhausted } else { .RateLimit },
+            .Overloaded => if message_indicates_quota_exhaustion(input.message) { .QuotaExhausted } else { .Overloaded },
+            .Auth | .PolicyDenied | .InvalidRequest | .Timeout | .Unavailable | .ProviderError => cat,
+        }
+    }
+    let .Some(code) = input.status_code else { return .ProviderError }
+    classify_status_code(code, if is_pressure_status(code) { input.message } else { "" })
+}
+
+/// Convenience wrapper classifying an HTTP status code and response message.
+pub fn classify_http_failure(status_code: u16, message: str) -> bloodpool.model.ErrorCategory {
+    classify_failure(ProviderFailureInput {
+        status_code: .Some(status_code), error_category: .None, message: message.clone(), retry_after_ns: .None,
+    })
+}
+
+priv struct ProviderRouteEntry {
+    priv enabled: bool, priv residency: bloodpool.model.DataResidency,
+    priv zero_retention: bool, priv no_training: bool, priv fallbacks: Vec<str>,
+    priv state: BreakerState, priv consecutive_failures: u64,
+    priv half_open_leases_ns: Vec<u64>, priv half_open_ok: u64,
+    priv opened_at_ns: u64, priv active_cooldown_ns: u64, priv pressure_events_ns: Vec<u64>,
+    priv quota_trips: u64, priv breaker_trips: u64, priv failovers_from: u64, priv failovers_to: u64,
+}
+
+priv fn clone_entry(e: ProviderRouteEntry) -> ProviderRouteEntry {
+    ProviderRouteEntry {
+        enabled: e.enabled, residency: e.residency, zero_retention: e.zero_retention, no_training: e.no_training,
+        fallbacks: e.fallbacks.clone(), state: e.state, consecutive_failures: e.consecutive_failures,
+        half_open_leases_ns: e.half_open_leases_ns.clone(), half_open_ok: e.half_open_ok,
+        opened_at_ns: e.opened_at_ns, active_cooldown_ns: e.active_cooldown_ns,
+        pressure_events_ns: e.pressure_events_ns.clone(), quota_trips: e.quota_trips,
+        breaker_trips: e.breaker_trips, failovers_from: e.failovers_from, failovers_to: e.failovers_to,
+    }
+}
+
+priv fn prune_pressure_window(mut events: Vec<u64>, window_ns: u64, now_ns: u64) {
+    let kept: Vec<u64> = Vec.new<u64>()
+    let cutoff: u64 = std.u64.saturating_sub(now_ns, window_ns)
+    for i in 0..events.len() {
+        let ts: u64 = events[i]
+        if ts >= cutoff && ts <= now_ns { kept.push(ts) }
+    }
+    events = kept
+}
+
+priv fn advance_breaker(mut e: ProviderRouteEntry, now_ns: u64, lease_ns: u64) {
+    if e.state == .Open && now_ns >= std.u64.saturating_add(e.opened_at_ns, e.active_cooldown_ns) {
+        e.state = .HalfOpen; e.half_open_leases_ns.clear(); e.half_open_ok = 0u64
+    } else if e.state == .HalfOpen && e.half_open_leases_ns.len() > 0u64 {
+        let kept: Vec<u64> = Vec.new<u64>()
+        for i in 0..e.half_open_leases_ns.len() {
+            let ts: u64 = e.half_open_leases_ns[i]
+            if now_ns < ts || now_ns - ts < lease_ns { kept.push(ts) }
+        }
+        e.half_open_leases_ns = kept
+    }
+}
+
+priv fn release_one_lease(mut leases: Vec<u64>) {
+    if leases.len() == 0u64 { return }
+    let kept: Vec<u64> = Vec.new<u64>()
+    for i in 1..leases.len() { kept.push(leases[i]) }
+    leases = kept
+}
+
+priv fn next_lease_retry_ns(leases: Vec<u64>, lease_ns: u64, now_ns: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..leases.len() {
+        let rem: u64 = std.u64.saturating_sub(lease_ns, std.u64.saturating_sub(now_ns, leases[i]))
+        best = min_opt_u64(best, rem)
+    }
+    best
+}
+
+priv fn remaining_cooldown_ns(e: ProviderRouteEntry, now_ns: u64) -> u64 {
+    std.u64.saturating_sub(std.u64.saturating_add(e.opened_at_ns, e.active_cooldown_ns), now_ns)
+}
+
+priv fn open_breaker(mut e: ProviderRouteEntry, now_ns: u64, cooldown_ns: u64, is_quota: bool) {
+    e.state = .Open; e.opened_at_ns = now_ns; e.active_cooldown_ns = cooldown_ns
+    e.half_open_leases_ns.clear(); e.half_open_ok = 0u64
+    e.breaker_trips = e.breaker_trips + 1u64
+    if is_quota { e.quota_trips = e.quota_trips + 1u64 }
+}
+
+priv fn min_opt_u64(cur: Option<u64>, cand: u64) -> Option<u64> {
+    match cur { .None => .Some(cand), .Some(v) => .Some(std.num.min<u64>(v, cand)) }
+}
+
+priv fn min_opt_opt(cur: Option<u64>, cand: Option<u64>) -> Option<u64> {
+    match cand { .None => cur, .Some(v) => min_opt_u64(cur, v) }
+}
+
+/// Deterministic `primary -> fallback` router combining policy gating, per-provider
+/// circuit breakers, rolling-window quota detection, and priority AIMD pacing.
+pub struct FailoverRouter {
+    priv breaker_cfg: BreakerConfig, priv pacer: Pacer, priv entries: Map<str, ProviderRouteEntry>,
+    priv total_failovers: u64, priv total_quota_trips: u64,
+}
+
+/// Creates a [[FailoverRouter]] from a [[bloodpool.model.GatewayConfig]] and validated [[BreakerConfig]].
+pub fn FailoverRouter.new(gw: bloodpool.model.GatewayConfig, breaker_cfg: BreakerConfig) -> FailoverRouter fails { RoutingError } {
+    breaker_cfg.validate()?
+    let pacer = Pacer.new()
+    let entries: Map<str, ProviderRouteEntry> = Map.new<str, ProviderRouteEntry>()
+    for prof in gw.providers {
+        if prof.enabled {
+            pacer.register(prof.name, PacingConfig.from_rate_limit(prof.rate_limit)) catch { err => fail .PacingFailed { err } }
+        }
+        entries.insert(prof.name.clone(), ProviderRouteEntry {
+            enabled: prof.enabled, residency: prof.residency, zero_retention: prof.zero_retention,
+            no_training: prof.no_training, fallbacks: prof.fallbacks.clone(),
+            state: .Closed, consecutive_failures: 0u64, half_open_leases_ns: Vec.new<u64>(), half_open_ok: 0u64,
+            opened_at_ns: 0u64, active_cooldown_ns: 0u64, pressure_events_ns: Vec.new<u64>(),
+            quota_trips: 0u64, breaker_trips: 0u64, failovers_from: 0u64, failovers_to: 0u64,
+        })
+    }
+    FailoverRouter { breaker_cfg, pacer, entries, total_failovers: 0u64, total_quota_trips: 0u64 }
+}
+
+priv fn get_entry(r: FailoverRouter, provider: str) -> ProviderRouteEntry fails { RoutingError } {
+    let .Some(e) = r.entries.get_view(provider) else { fail .UnknownProvider { provider: provider.clone() } }
+    clone_entry(e)
+}
+
+priv fn check_candidate_policy(e: ProviderRouteEntry, req_policy: bloodpool.model.ZdrPolicy, primary_res: bloodpool.model.DataResidency, is_fallback: bool) -> Option<SkipReason> {
+    if !e.enabled { return .Some(.Disabled) }
+    if !req_policy.permits(e.residency, e.zero_retention, e.no_training) { return .Some(.PolicyDenied) }
+    let cross_region: bool = is_fallback && !req_policy.allow_fallback_cross_region
+        && primary_res != .Any && e.residency != primary_res && e.residency != .LocalOnly
+    if cross_region { .Some(.CrossRegionDenied) } else { .None }
+}
+
+priv fn apply_quota_trip(mut r: FailoverRouter, mut e: ProviderRouteEntry, provider: str, retry_after_ns: Option<u64>, now_ns: u64) -> u64 fails { RoutingError } {
+    let cd: u64 = std.num.max<u64>(r.breaker_cfg.quota_cooldown_ns, retry_after_ns ?? 0u64)
+    open_breaker(mut e, now_ns, cd, true)
+    r.total_quota_trips = r.total_quota_trips + 1u64
+    if !e.enabled { return cd }
+    let backoff: u64 = r.pacer.record_congestion(provider, .Some(cd), now_ns) catch { err => fail .PacingFailed { err } }
+    std.num.max<u64>(cd, backoff)
+}
+
+/// Deterministically selects `primary` or the first eligible fallback satisfying policy,
+/// circuit breaker state, and priority AIMD pacing.
+pub fn FailoverRouter.route(mut r: FailoverRouter, primary: str, req: bloodpool.model.ChatRequest, est_tokens: u64, now_ns: u64) -> RouteDecision fails { RoutingError } {
+    let prim_entry: ProviderRouteEntry = get_entry(r, primary)?
+    let primary_res: bloodpool.model.DataResidency = prim_entry.residency
+    let chain: Vec<str> = Vec.new<str>()
+    chain.push(primary.clone())
+    for fb in prim_entry.fallbacks { chain.push(fb.clone()) }
+    let seen: Set<str> = Set.new<str>()
+    let skipped: Vec<SkippedProvider> = Vec.new<SkippedProvider>()
+    let min_retry: Option<u64> = .None
+    let saw_transient: bool = false
+    for i in 0..chain.len() {
+        let name: str = chain[i].clone()
+        let is_fb: bool = i > 0u64
+        if !seen.insert(name.clone()) {
+            skipped.push(SkippedProvider { provider: name, reason: .Duplicate, retry_after_ns: .None }); continue
+        }
+        let .Some(raw_e) = r.entries.get_view(name) else {
+            skipped.push(SkippedProvider { provider: name, reason: .Missing, retry_after_ns: .None }); continue
+        }
+        let e: ProviderRouteEntry = clone_entry(raw_e)
+        if check_candidate_policy(e, req.policy, primary_res, is_fb) is .Some(reason) {
+            skipped.push(SkippedProvider { provider: name, reason, retry_after_ns: .None }); continue
+        }
+        advance_breaker(mut e, now_ns, r.breaker_cfg.cooldown_ns)
+        let st: BreakerState = e.state
+        if st == .Open {
+            let rem: u64 = remaining_cooldown_ns(e, now_ns)
+            r.entries.insert(name.clone(), e)
+            saw_transient = true; min_retry = min_opt_u64(min_retry, rem)
+            skipped.push(SkippedProvider { provider: name, reason: .CircuitOpen, retry_after_ns: .Some(rem) }); continue
+        }
+        if st == .HalfOpen && e.half_open_leases_ns.len() >= r.breaker_cfg.half_open_max_probes {
+            let rem: Option<u64> = next_lease_retry_ns(e.half_open_leases_ns, r.breaker_cfg.cooldown_ns, now_ns)
+            r.entries.insert(name.clone(), e); saw_transient = true; min_retry = min_opt_opt(min_retry, rem)
+            skipped.push(SkippedProvider { provider: name, reason: .HalfOpenFull, retry_after_ns: rem }); continue
+        }
+        let pace_dec = r.pacer.try_acquire(name, req.priority, est_tokens, now_ns) catch {
+            err => { r.entries.insert(name.clone(), e); fail .PacingFailed { err } },
+        }
+        match pace_dec {
+            .Allowed => {
+                let is_probe: bool = st == .HalfOpen
+                if is_probe { e.half_open_leases_ns.push(now_ns) }
+                if is_fb {
+                    e.failovers_to = e.failovers_to + 1u64
+                    r.total_failovers = r.total_failovers + 1u64
+                    let pe: ProviderRouteEntry = get_entry(r, primary)?
+                    pe.failovers_from = pe.failovers_from + 1u64
+                    r.entries.insert(primary.clone(), pe)
+                }
+                r.entries.insert(name.clone(), e)
+                return RouteDecision { provider: name, primary: primary.clone(), is_fallback: is_fb, is_probe, skipped }
+            },
+            .Throttled { retry_after_ns, .. } => {
+                r.entries.insert(name.clone(), e)
+                saw_transient = true; min_retry = min_opt_u64(min_retry, retry_after_ns)
+                skipped.push(SkippedProvider { provider: name, reason: .Paced, retry_after_ns: .Some(retry_after_ns) })
+            },
+            .ExceedsBurst { .. } => {
+                r.entries.insert(name.clone(), e); saw_transient = true
+                skipped.push(SkippedProvider { provider: name, reason: .Paced, retry_after_ns: .None })
+            },
+        }
+    }
+    if saw_transient { fail .AllProvidersExhausted { primary: primary.clone(), retry_after_ns: min_retry, attempted: skipped.len() } }
+    fail .NoEligibleProvider { primary: primary.clone(), attempted: skipped.len() }
+}
+
+/// Records a successful call to `provider`, closing `HalfOpen` breakers after `half_open_successes`.
+pub fn FailoverRouter.record_success(mut r: FailoverRouter, provider: str, now_ns: u64) -> BreakerState fails { RoutingError } {
+    let e: ProviderRouteEntry = get_entry(r, provider)?
+    advance_breaker(mut e, now_ns, r.breaker_cfg.cooldown_ns)
+    e.consecutive_failures = 0u64
+    if e.state == .HalfOpen {
+        release_one_lease(mut e.half_open_leases_ns)
+        e.half_open_ok = e.half_open_ok + 1u64
+        if e.half_open_ok >= r.breaker_cfg.half_open_successes {
+            e.state = .Closed; e.half_open_leases_ns.clear(); e.half_open_ok = 0u64; e.active_cooldown_ns = 0u64
+        }
+    }
+    let st: BreakerState = e.state
+    let is_enabled: bool = e.enabled
+    r.entries.insert(provider.clone(), e)
+    if is_enabled { let _ = r.pacer.record_success(provider, now_ns) catch { err => fail .PacingFailed { err } } }
+    st
+}
+
+/// Classifies and records a failure for `provider`. Non-pressure client/auth errors never trip
+/// quota exhaustion, rolling windows, AIMD backoff, or the circuit breaker.
+pub fn FailoverRouter.record_failure(mut r: FailoverRouter, provider: str, input: ProviderFailureInput, now_ns: u64) -> ProviderFailureOutcome fails { RoutingError } {
+    let e: ProviderRouteEntry = get_entry(r, provider)?
+    advance_breaker(mut e, now_ns, r.breaker_cfg.cooldown_ns)
+    let cat: bloodpool.model.ErrorCategory = classify_failure(input)
+    let rolling_tripped: bool = false
+    let retry_out: Option<u64> = input.retry_after_ns
+    match cat {
+        .Auth | .InvalidRequest | .PolicyDenied => {
+            if e.state == .HalfOpen { release_one_lease(mut e.half_open_leases_ns) }
+        },
+        .QuotaExhausted => {
+            prune_pressure_window(mut e.pressure_events_ns, r.breaker_cfg.rolling_window_ns, now_ns)
+            e.pressure_events_ns.push(now_ns)
+            e.consecutive_failures = e.consecutive_failures + 1u64
+            retry_out = .Some(apply_quota_trip(mut r, mut e, provider, input.retry_after_ns, now_ns)?)
+        },
+        .RateLimit | .Overloaded => {
+            prune_pressure_window(mut e.pressure_events_ns, r.breaker_cfg.rolling_window_ns, now_ns)
+            e.pressure_events_ns.push(now_ns)
+            e.consecutive_failures = e.consecutive_failures + 1u64
+            if e.pressure_events_ns.len() >= r.breaker_cfg.quota_window_threshold {
+                rolling_tripped = true; cat = .QuotaExhausted
+                retry_out = .Some(apply_quota_trip(mut r, mut e, provider, input.retry_after_ns, now_ns)?)
+            } else {
+                if e.state == .HalfOpen || e.consecutive_failures >= r.breaker_cfg.failure_threshold {
+                    open_breaker(mut e, now_ns, std.num.max<u64>(r.breaker_cfg.cooldown_ns, input.retry_after_ns ?? 0u64), false)
+                }
+                if e.enabled {
+                    retry_out = .Some(r.pacer.record_congestion(provider, input.retry_after_ns, now_ns) catch { err => fail .PacingFailed { err } })
+                }
+            }
+        },
+        .Timeout | .Unavailable | .ProviderError => {
+            e.consecutive_failures = e.consecutive_failures + 1u64
+            if e.state == .HalfOpen || e.consecutive_failures >= r.breaker_cfg.failure_threshold {
+                let cd: u64 = std.num.max<u64>(r.breaker_cfg.cooldown_ns, input.retry_after_ns ?? 0u64)
+                open_breaker(mut e, now_ns, cd, false); retry_out = .Some(cd)
+            }
+        },
+    }
+    let st: BreakerState = e.state
+    r.entries.insert(provider.clone(), e)
+    ProviderFailureOutcome {
+        provider: provider.clone(), category: cat, rolling_window_tripped: rolling_tripped,
+        breaker_state: st, retry_after_ns: retry_out, aimd_factor_bps: r.pacer.factor_bps(provider) ?? BPS_SCALE,
+    }
+}
+
+/// Returns the effective [[BreakerState]] for `provider` as of `now_ns`, advancing elapsed cooldowns.
+pub fn FailoverRouter.breaker_state(mut r: FailoverRouter, provider: str, now_ns: u64) -> Option<BreakerState> {
+    let .Some(raw_e) = r.entries.get_view(provider) else { return .None }
+    let e: ProviderRouteEntry = clone_entry(raw_e)
+    advance_breaker(mut e, now_ns, r.breaker_cfg.cooldown_ns)
+    let st: BreakerState = e.state
+    r.entries.insert(provider.clone(), e)
+    .Some(st)
+}
+
+/// Resets breaker, rolling window, and AIMD pacer state for `provider` at `now_ns`.
+pub fn FailoverRouter.reset_provider(mut r: FailoverRouter, provider: str, now_ns: u64) fails { RoutingError } {
+    let e: ProviderRouteEntry = get_entry(r, provider)?
+    e.state = .Closed; e.consecutive_failures = 0u64; e.half_open_leases_ns.clear(); e.half_open_ok = 0u64
+    e.opened_at_ns = 0u64; e.active_cooldown_ns = 0u64; e.pressure_events_ns.clear()
+    let is_enabled: bool = e.enabled
+    r.entries.insert(provider.clone(), e)
+    if is_enabled { r.pacer.reset_provider(provider, now_ns) catch { err => fail .PacingFailed { err } } }
+}
+
+/// Returns aggregate count of requests routed to a fallback provider.
+pub fn FailoverRouter.total_failovers(r: FailoverRouter) -> u64 { r.total_failovers }
+
+/// Returns aggregate count of quota-exhaustion breaker trips.
+pub fn FailoverRouter.total_quota_trips(r: FailoverRouter) -> u64 { r.total_quota_trips }
+
+/// Returns a deterministic diagnostic snapshot for `provider` as of `now_ns`.
+pub fn FailoverRouter.provider_status(mut r: FailoverRouter, provider: str, now_ns: u64) -> Option<ProviderRouteStatus> {
+    let .Some(raw_e) = r.entries.get_view(provider) else { return .None }
+    let e: ProviderRouteEntry = clone_entry(raw_e)
+    advance_breaker(mut e, now_ns, r.breaker_cfg.cooldown_ns)
+    prune_pressure_window(mut e.pressure_events_ns, r.breaker_cfg.rolling_window_ns, now_ns)
+    let status = ProviderRouteStatus {
+        provider: provider.clone(), enabled: e.enabled, breaker_state: e.state,
+        consecutive_failures: e.consecutive_failures, rolling_pressure_events: e.pressure_events_ns.len(),
+        quota_trips: e.quota_trips, breaker_trips: e.breaker_trips,
+        half_open_in_flight: e.half_open_leases_ns.len(), half_open_successes: e.half_open_ok,
+        failovers_from: e.failovers_from, failovers_to: e.failovers_to,
+        pacing: r.pacer.snapshot(provider, now_ns) ?? ProviderPacingSnapshot {
+            provider: provider.clone(), aimd_factor_bps: 0u64, effective_rpm: 0u64, effective_tpm: 0u64,
+            available_rpm_tokens: 0u64, available_tpm_tokens: 0u64, admitted: 0u64, throttled: 0u64,
+            throttled_priority: 0u64, decreases: 0u64, increases: 0u64, backoff_attempts: 0u64,
+        },
+    }
+    r.entries.insert(provider.clone(), e)
+    .Some(status)
+}

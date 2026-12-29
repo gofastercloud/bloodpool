@@ -1,0 +1,405 @@
+/// Deterministic unit and regression tests for `bloodpool.routing`.
+/// Zero wall-clock sleeps, zero `pub` items, direct top-level assertions in every test block.
+namespace bloodpool.routing
+
+fn mk_profile(
+    name: str,
+    residency: bloodpool.model.DataResidency,
+    fallbacks: Vec<str>,
+    rpm: u64,
+    tpm: u64,
+    enabled: bool,
+) -> bloodpool.model.ProviderProfile {
+    bloodpool.model.ProviderProfile {
+        name: name.clone(),
+        kind: .OpenAiCompat,
+        endpoint: "https://api.example.invalid/v1",
+        command: "",
+        args: Vec.new<str>(),
+        model: "m1",
+        cred_env: .None,
+        headers: Map.new<str, str>(),
+        residency,
+        zero_retention: true,
+        no_training: true,
+        priority: 0u64,
+        fallbacks: fallbacks.clone(),
+        enabled,
+        rate_limit: bloodpool.model.RateLimitConfig { rpm, tpm, max_concurrency: 4u64 },
+        timeouts: bloodpool.model.TimeoutConfig {},
+    }
+}
+
+fn mk_gateway(providers: Vec<bloodpool.model.ProviderProfile>) -> bloodpool.model.GatewayConfig {
+    bloodpool.model.GatewayConfig {
+        socket_path: "",
+        telltale_uds: .None,
+        telltale_enabled: false,
+        default_policy: bloodpool.model.ZdrPolicy.default(),
+        allowed_hosts: ["api.example.invalid"],
+        max_body_bytes: 65_536u64,
+        max_pool_sessions: 8u64,
+        providers: providers.clone(),
+    }
+}
+
+fn mk_request(
+    req_id: str,
+    priority: bloodpool.model.Priority,
+    policy: bloodpool.model.ZdrPolicy,
+) -> bloodpool.model.ChatRequest {
+    bloodpool.model.ChatRequest {
+        request_id: req_id.clone(),
+        model: "m1",
+        messages: [bloodpool.model.Message { role: .User, content: "ping" }],
+        system_prompt: .None,
+        tools: Vec.new<bloodpool.model.ToolDefinition>(),
+        priority,
+        policy,
+    }
+}
+
+test "BreakerConfig.validate rejects zero bounds and FailoverRouter.new enforces it" {
+    let gw = mk_gateway([mk_profile("p1", .Au, Vec.new<str>(), 60u64, 10_000u64, true)])
+    let base: BreakerConfig = BreakerConfig.default()
+
+    let bad_probes = BreakerConfig { half_open_max_probes: 0u64, ..base }
+    let probes_err: bool = try {
+        let _ = FailoverRouter.new(gw, bad_probes)?
+        false
+    } catch {
+        RoutingError.InvalidBreakerConfig { field } => field == "half_open_max_probes",
+        _ => false,
+    }
+    assert(probes_err)
+
+    let bad_ok = BreakerConfig { half_open_successes: 0u64, ..base }
+    let ok_err: bool = try {
+        bad_ok.validate()?
+        false
+    } catch {
+        RoutingError.InvalidBreakerConfig { field } => field == "half_open_successes",
+        _ => false,
+    }
+    assert(ok_err)
+
+    let bad_fail = BreakerConfig { failure_threshold: 0u64, ..base }
+    let fail_err: bool = try {
+        bad_fail.validate()?
+        false
+    } catch {
+        RoutingError.InvalidBreakerConfig { field } => field == "failure_threshold",
+        _ => false,
+    }
+    assert(fail_err)
+
+    let bad_cd = BreakerConfig { cooldown_ns: 0u64, ..base }
+    let cd_err: bool = try { bad_cd.validate()?; false } catch {
+        RoutingError.InvalidBreakerConfig { field } => field == "cooldown_ns",
+        _ => false,
+    }
+    assert(cd_err)
+
+    let bad_win = BreakerConfig { rolling_window_ns: 0u64, ..base }
+    let win_err: bool = try { bad_win.validate()?; false } catch {
+        RoutingError.InvalidBreakerConfig { field } => field == "rolling_window_ns",
+        _ => false,
+    }
+    assert(win_err)
+
+    let bad_qthr = BreakerConfig { quota_window_threshold: 0u64, ..base }
+    let qthr_err: bool = try { bad_qthr.validate()?; false } catch {
+        RoutingError.InvalidBreakerConfig { field } => field == "quota_window_threshold",
+        _ => false,
+    }
+    assert(qthr_err)
+
+    let bad_qcd = BreakerConfig { quota_cooldown_ns: 0u64, ..base }
+    let qcd_err: bool = try { bad_qcd.validate()?; false } catch {
+        RoutingError.InvalidBreakerConfig { field } => field == "quota_cooldown_ns",
+        _ => false,
+    }
+    assert(qcd_err)
+
+    let valid_router = FailoverRouter.new(gw, base)?
+    assert(valid_router.breaker_state("p1", 0u64) == .Some(.Closed))
+}
+
+test "400 and 401 messages mentioning billing never trip QuotaExhausted or breaker" {
+    assert(classify_http_failure(400u16, "invalid billing_address field") == .InvalidRequest)
+    assert(classify_http_failure(401u16, "billing account invalid quota") == .Auth)
+    assert(classify_http_failure(404u16, "billing endpoint missing") == .InvalidRequest)
+    assert(classify_http_failure(422u16, "credit balance format invalid") == .InvalidRequest)
+    assert(classify_failure(ProviderFailureInput { status_code: .None, error_category: .None, message: "billing error", retry_after_ns: .None }) == .ProviderError)
+
+    // Pressure statuses and explicit QuotaExhausted category DO trigger QuotaExhausted.
+    assert(classify_http_failure(429u16, "rate limit exceeded") == .RateLimit)
+    assert(classify_http_failure(429u16, "insufficient_quota: billing limit reached") == .QuotaExhausted)
+    assert(classify_http_failure(529u16, "overloaded") == .Overloaded)
+    assert(classify_http_failure(529u16, "daily limit reached") == .QuotaExhausted)
+    assert(classify_http_failure(403u16, "forbidden") == .Auth)
+    assert(classify_http_failure(403u16, "credit balance too low") == .QuotaExhausted)
+    assert(classify_failure(ProviderFailureInput { status_code: .Some(400u16), error_category: .Some(.QuotaExhausted), message: "", retry_after_ns: .None }) == .QuotaExhausted)
+
+    let gw = mk_gateway([mk_profile("primary", .Au, Vec.new<str>(), 60u64, 10_000u64, true)])
+    let bcfg = BreakerConfig {
+        failure_threshold: 2u64,
+        half_open_max_probes: 1u64,
+        half_open_successes: 1u64,
+        cooldown_ns: 1_000u64,
+        rolling_window_ns: 5_000u64,
+        quota_window_threshold: 2u64,
+        quota_cooldown_ns: 10_000u64,
+    }
+    let router = FailoverRouter.new(gw, bcfg)?
+    let out1 = router.record_failure("primary", ProviderFailureInput { status_code: .Some(400u16), error_category: .None, message: "invalid billing_address", retry_after_ns: .None }, 100u64)?
+    let out2 = router.record_failure("primary", ProviderFailureInput { status_code: .Some(401u16), error_category: .None, message: "billing token rejected; quota exceeded", retry_after_ns: .None }, 200u64)?
+    let out3 = router.record_failure("primary", ProviderFailureInput { status_code: .Some(400u16), error_category: .None, message: "invalid billing_address", retry_after_ns: .None }, 300u64)?
+    assert(out1.category == .InvalidRequest && out1.breaker_state == .Closed && !out1.rolling_window_tripped)
+    assert(out2.category == .Auth && out2.breaker_state == .Closed && !out2.rolling_window_tripped)
+    assert(out3.category == .InvalidRequest && out3.breaker_state == .Closed && out3.aimd_factor_bps == BPS_SCALE)
+    assert(router.total_quota_trips() == 0u64)
+}
+
+test "priority pacing reserves burst headroom for Interactive over Normal and Batch" {
+    let pacer = Pacer.new()
+    let cfg = PacingConfig {
+        base_rpm: 10u64,
+        base_tpm: 1_000u64,
+        rpm_burst: 10u64,
+        tpm_burst: 1_000u64,
+        retry_base_ns: 100u64,
+        retry_max_ns: 1_000u64,
+        retry_max_attempts: 4u64,
+        aimd: AimdConfig.default(),
+    }
+    pacer.register("p", cfg)?
+    // Consume 6 requests (4 RPM left = 40% headroom).
+    for i in 0..6 {
+        assert(pacer.try_acquire("p", .Batch, 100u64, i)?.is_allowed())
+    }
+    // Batch requires > 40% remaining (1 + 4 = 5 RPM needed), so it is throttled now.
+    let batch_dec = pacer.try_acquire("p", .Batch, 10u64, 10u64)?
+    assert(batch_dec is .Throttled { priority: .Batch, rpm_limited: true, .. })
+    // Normal leaves 15% (1 RPM), so 3 Normal requests succeed before hitting reserve.
+    assert(pacer.try_acquire("p", .Normal, 10u64, 11u64)?.is_allowed())
+    assert(pacer.try_acquire("p", .Normal, 10u64, 12u64)?.is_allowed())
+    assert(pacer.try_acquire("p", .Normal, 10u64, 13u64)?.is_allowed())
+    let norm_dec = pacer.try_acquire("p", .Normal, 10u64, 14u64)?
+    assert(norm_dec is .Throttled { priority: .Normal, .. })
+    // Interactive still gets the final reserved RPM token.
+    assert(pacer.try_acquire("p", .Interactive, 10u64, 15u64)?.is_allowed())
+    let last_dec = pacer.try_acquire("p", .Interactive, 10u64, 16u64)?
+    assert(last_dec is .Throttled { priority: .Interactive, rpm_limited: true, .. })
+    let snap = pacer.snapshot("p", 16u64)
+    assert(snap is .Some(s) && s.admitted == 10u64 && s.throttled_priority == 2u64)
+}
+
+test "RPM is not consumed when TPM rejects, and AIMD scales rate with schedule backoff" {
+    let pacer = Pacer.new()
+    let cfg = PacingConfig {
+        base_rpm: 100u64,
+        base_tpm: 1_000u64,
+        rpm_burst: 10u64,
+        tpm_burst: 100u64,
+        retry_base_ns: 100u64,
+        retry_max_ns: 500u64,
+        retry_max_attempts: 3u64,
+        aimd: AimdConfig {
+            min_factor_bps: 2_500u64,
+            max_factor_bps: 10_000u64,
+            add_step_bps: 1_000u64,
+            mult_decrease_bps: 5_000u64,
+            successes_per_increase: 2u64,
+            normal_cap_bps: 10_000u64,
+            batch_cap_bps: 10_000u64,
+        },
+    }
+    pacer.register("p", cfg)?
+    assert(pacer.try_acquire("p", .Interactive, 80u64, 0u64)?.is_allowed())
+    // 50 tokens exceeds remaining 20 TPM tokens; RPM MUST stay at 9.
+    let tpm_deny = pacer.try_acquire("p", .Interactive, 50u64, 0u64)?
+    assert(tpm_deny is .Throttled { rpm_limited: false, tpm_limited: true, retry_after_ns, .. } && retry_after_ns > 0u64)
+    let snap = pacer.snapshot("p", 0u64)
+    assert(snap is .Some(s) && s.available_rpm_tokens == 9u64)
+
+    // ExceedsBurst when request exceeds configured TPM burst.
+    assert(pacer.try_acquire("p", .Interactive, 500u64, 0u64)? is .ExceedsBurst { tpm_exceeded: true, .. })
+
+    // AIMD multiplicative decrease + deterministic schedule backoff + Retry-After hint.
+    let d1: u64 = pacer.record_congestion("p", .None, 100u64)?
+    assert(d1 == 100u64 && pacer.factor_bps("p") == .Some(5_000u64) && pacer.effective_rpm("p") == .Some(50u64))
+    let d2: u64 = pacer.record_congestion("p", .Some(350u64), 200u64)?
+    assert(d2 == 350u64 && pacer.factor_bps("p") == .Some(2_500u64))
+    let d3: u64 = pacer.record_congestion("p", .None, 600u64)?
+    assert(d3 == 400u64 && pacer.factor_bps("p") == .Some(2_500u64))
+
+    // Backoff schedule exhausts cleanly after retry_max_attempts (3).
+    assert(pacer.next_backoff_ns("p", .None, 1_000u64)?.is_none())
+
+    // AIMD additive increase requires successes_per_increase (2) consecutive successes.
+    assert(pacer.record_success("p", 1_100u64)? == 2_500u64)
+    assert(pacer.record_success("p", 1_200u64)? == 3_500u64)
+    assert(pacer.effective_tpm("p") == .Some(350u64))
+    pacer.reset_provider("p", 1_300u64)?
+    assert(pacer.factor_bps("p") == .Some(10_000u64))
+}
+
+test "circuit breaker transitions Closed -> Open -> HalfOpen -> Closed and handles probe failure" {
+    let gw = mk_gateway([mk_profile("p1", .Au, Vec.new<str>(), 60u64, 10_000u64, true)])
+    let bcfg = BreakerConfig {
+        failure_threshold: 2u64,
+        half_open_max_probes: 1u64,
+        half_open_successes: 2u64,
+        cooldown_ns: 1_000u64,
+        rolling_window_ns: 10_000u64,
+        quota_window_threshold: 5u64,
+        quota_cooldown_ns: 5_000u64,
+    }
+    let router = FailoverRouter.new(gw, bcfg)?
+    let req = mk_request("r", .Interactive, bloodpool.model.ZdrPolicy.default())
+
+    assert(router.record_failure("p1", ProviderFailureInput { status_code: .Some(503u16), error_category: .None, message: "", retry_after_ns: .None }, 10u64)?.breaker_state == .Closed)
+    assert(router.record_failure("p1", ProviderFailureInput { status_code: .Some(503u16), error_category: .None, message: "", retry_after_ns: .None }, 20u64)?.breaker_state == .Open)
+
+    let open_err: bool = try { let _ = router.route("p1", req, 10u64, 500u64)?; false } catch {
+        RoutingError.AllProvidersExhausted { retry_after_ns, .. } => retry_after_ns == .Some(520u64),
+        _ => false,
+    }
+    assert(open_err)
+
+    // After cooldown expires (1020), HalfOpen admits 1 probe and blocks a 2nd concurrent probe.
+    let probe1 = router.route("p1", req, 10u64, 1_020u64)?
+    assert(probe1.is_probe)
+    let full_err: bool = try { let _ = router.route("p1", req, 10u64, 1_021u64)?; false } catch {
+        RoutingError.AllProvidersExhausted { .. } => true,
+        _ => false,
+    }
+    assert(full_err)
+
+    // Probe failure immediately re-opens breaker; next cooldown allows recovery.
+    assert(router.record_failure("p1", ProviderFailureInput { status_code: .Some(502u16), error_category: .None, message: "", retry_after_ns: .None }, 1_030u64)?.breaker_state == .Open)
+    let probe2 = router.route("p1", req, 10u64, 2_030u64)?
+    assert(probe2.is_probe)
+    assert(router.record_success("p1", 2_040u64)? == .HalfOpen)
+    let probe3 = router.route("p1", req, 10u64, 2_050u64)?
+    assert(probe3.is_probe)
+    assert(router.record_success("p1", 2_060u64)? == .Closed)
+}
+
+test "rolling-window quota classifier expires old events and trips on burst inside window" {
+    let gw = mk_gateway([mk_profile("p1", .Au, Vec.new<str>(), 60u64, 10_000u64, true)])
+    let bcfg = BreakerConfig {
+        failure_threshold: 10u64,
+        half_open_max_probes: 1u64,
+        half_open_successes: 1u64,
+        cooldown_ns: 1_000u64,
+        rolling_window_ns: 1_000u64,
+        quota_window_threshold: 3u64,
+        quota_cooldown_ns: 20_000u64,
+    }
+    let router = FailoverRouter.new(gw, bcfg)?
+    let rl_in = ProviderFailureInput { status_code: .Some(429u16), error_category: .None, message: "slow down", retry_after_ns: .None }
+
+    assert(!router.record_failure("p1", rl_in, 100u64)?.rolling_window_tripped)
+    assert(!router.record_failure("p1", rl_in, 200u64)?.rolling_window_tripped)
+    // Event at t=100 has expired by t=1150 (cutoff=150), leaving only 2 events (200, 1150).
+    let o_exp = router.record_failure("p1", rl_in, 1_150u64)?
+    assert(!o_exp.rolling_window_tripped && o_exp.category == .RateLimit && o_exp.breaker_state == .Closed)
+    // Third event inside window [1150..1190] trips rolling quota exhaustion.
+    let o_trip = router.record_failure("p1", rl_in, 1_190u64)?
+    assert(o_trip.rolling_window_tripped && o_trip.category == .QuotaExhausted && o_trip.breaker_state == .Open)
+    assert(router.total_quota_trips() == 1u64)
+}
+
+test "deterministic primary->fallback routing enforces residency, disables, and cycles" {
+    let p1 = mk_profile("primary", .Au, ["disabled_fb", "us_fb", "primary", "au_fb"], 60u64, 10_000u64, true)
+    let p_dis = mk_profile("disabled_fb", .Au, Vec.new<str>(), 60u64, 10_000u64, false)
+    let p_us = mk_profile("us_fb", .Us, Vec.new<str>(), 60u64, 10_000u64, true)
+    let p_au = mk_profile("au_fb", .Au, Vec.new<str>(), 60u64, 10_000u64, true)
+    let gw = mk_gateway([p1, p_dis, p_us, p_au])
+    let router = FailoverRouter.new(gw, BreakerConfig.default())?
+    let req = mk_request("r1", .Normal, bloodpool.model.ZdrPolicy.default())
+
+    // Trip primary via immediate quota exhaustion (429 with quota message).
+    let _ = router.record_failure("primary", ProviderFailureInput { status_code: .Some(429u16), error_category: .None, message: "insufficient_quota", retry_after_ns: .None }, 100u64)?
+    // Cross-region fallback is blocked by default (allow_fallback_cross_region=false), duplicate cycle skipped, AU fallback chosen.
+    let dec = router.route("primary", req, 10u64, 200u64)?
+    assert(dec.provider == "au_fb" && dec.is_fallback && !dec.is_probe)
+    assert(dec.skipped.len() == 4u64)
+    assert(dec.skipped[0].reason == .CircuitOpen)
+    assert(dec.skipped[1].reason == .Disabled)
+    assert(dec.skipped[2].reason == .CrossRegionDenied)
+    assert(dec.skipped[3].reason == .Duplicate)
+    assert(router.total_failovers() == 1u64)
+
+    // With cross-region allowed, US fallback is chosen deterministically before AU fallback.
+    let cross_pol = bloodpool.model.ZdrPolicy { require_zero_retention: true, residency: .Any, allow_training: false, allow_fallback_cross_region: true }
+    let dec2 = router.route("primary", mk_request("r2", .Normal, cross_pol), 10u64, 210u64)?
+    assert(dec2.provider == "us_fb" && dec2.is_fallback)
+
+    let st = router.provider_status("primary", 220u64)
+    assert(st is .Some(ps) && ps.breaker_state == .Open && ps.failovers_from == 2u64 && ps.quota_trips == 1u64)
+}
+
+test "abandoned HalfOpen probe lease expires after cooldown_ns with retry hint" {
+    let gw = mk_gateway([mk_profile("p1", .Au, Vec.new<str>(), 60u64, 10_000u64, true)])
+    let bcfg = BreakerConfig {
+        failure_threshold: 1u64,
+        half_open_max_probes: 1u64,
+        half_open_successes: 1u64,
+        cooldown_ns: 1_000u64,
+        rolling_window_ns: 10_000u64,
+        quota_window_threshold: 5u64,
+        quota_cooldown_ns: 5_000u64,
+    }
+    let router = FailoverRouter.new(gw, bcfg)?
+    let req = mk_request("r_lease", .Interactive, bloodpool.model.ZdrPolicy.default())
+
+    // Open breaker at t=20; cooldown expires at t=1020.
+    assert(router.record_failure("p1", ProviderFailureInput { status_code: .Some(503u16), error_category: .None, message: "", retry_after_ns: .None }, 20u64)?.breaker_state == .Open)
+
+    // Admit probe 1 at t=1020 and deliberately never record success or failure.
+    let probe1 = router.route("p1", req, 10u64, 1_020u64)?
+    assert(probe1.is_probe)
+    assert(router.provider_status("p1", 1_020u64) is .Some(s1) && s1.half_open_in_flight == 1u64)
+
+    // Before lease expiry, route() reports AllProvidersExhausted with exact remaining retry hint.
+    let mid_err: bool = try { let _ = router.route("p1", req, 10u64, 1_500u64)?; false } catch {
+        RoutingError.AllProvidersExhausted { retry_after_ns, .. } => retry_after_ns == .Some(520u64),
+        _ => false,
+    }
+    assert(mid_err)
+    let edge_err: bool = try { let _ = router.route("p1", req, 10u64, 2_019u64)?; false } catch {
+        RoutingError.AllProvidersExhausted { retry_after_ns, .. } => retry_after_ns == .Some(1u64),
+        _ => false,
+    }
+    assert(edge_err)
+
+    // At t=2020 the abandoned lease expires and a replacement probe is admitted.
+    let probe2 = router.route("p1", req, 10u64, 2_020u64)?
+    assert(probe2.is_probe)
+    assert(router.provider_status("p1", 2_020u64) is .Some(s2) && s2.breaker_state == .HalfOpen && s2.half_open_in_flight == 1u64)
+    assert(router.record_success("p1", 2_030u64)? == .Closed)
+
+    // Verify independent expiry when half_open_max_probes == 2.
+    let bcfg2 = BreakerConfig { half_open_max_probes: 2u64, ..bcfg }
+    let router2 = FailoverRouter.new(gw, bcfg2)?
+    assert(router2.record_failure("p1", ProviderFailureInput { status_code: .Some(503u16), error_category: .None, message: "", retry_after_ns: .None }, 20u64)?.breaker_state == .Open)
+    assert(router2.route("p1", req, 10u64, 1_020u64)?.is_probe)
+    assert(router2.route("p1", req, 10u64, 1_500u64)?.is_probe)
+    // Both leases active at t=1600; earliest (t=1020) expires at t=2020 (420ns remaining).
+    let both_err: bool = try { let _ = router2.route("p1", req, 10u64, 1_600u64)?; false } catch {
+        RoutingError.AllProvidersExhausted { retry_after_ns, .. } => retry_after_ns == .Some(420u64),
+        _ => false,
+    }
+    assert(both_err)
+    // At t=2020 only the first lease expires, admitting one replacement probe while the second stays active.
+    assert(router2.route("p1", req, 10u64, 2_020u64)?.is_probe)
+    assert(router2.provider_status("p1", 2_020u64) is .Some(s3) && s3.half_open_in_flight == 2u64)
+    let second_err: bool = try { let _ = router2.route("p1", req, 10u64, 2_021u64)?; false } catch {
+        RoutingError.AllProvidersExhausted { retry_after_ns, .. } => retry_after_ns == .Some(479u64),
+        _ => false,
+    }
+    assert(second_err)
+}
