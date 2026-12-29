@@ -1,0 +1,356 @@
+/// End-to-end failover, UDS load, and `std.crypto.Secret` wipe verification tests.
+/// Zero wall-clock sleeps, zero `pub` items, and Australian spelling throughout.
+namespace bloodpool.server
+
+struct DetClockSt { now_ns: u64, step_ns: u64 }
+fn new_det_clock(start_ns: u64, step_ns: u64) -> std.sync.Shared<std.sync.Mutex<DetClockSt>> { std.sync.Shared.new_mutex<DetClockSt>(DetClockSt { now_ns: start_ns, step_ns }) }
+fn drop_det_clock(move s: std.sync.Shared<std.sync.Mutex<DetClockSt>>) { std.sync.Shared.release_mutex<DetClockSt>(move s) }
+layer DetClock(move sh: std.sync.Shared<std.sync.Mutex<DetClockSt>>): bloodpool.telemetry.TelltaleClock {
+    defer drop_det_clock(move sh)
+    fn now_ns() -> u64 { sh.with_mutex { mut st => let cur = st.now_ns; st.now_ns = std.u64.saturating_add(st.now_ns, st.step_ns); cur } }
+}
+
+struct CaptureTtSt { probe: bloodpool.telemetry.TelltaleSocketInfo, payloads: Vec<str> }
+fn new_capture_tt() -> std.sync.Shared<std.sync.Mutex<CaptureTtSt>> {
+    std.sync.Shared.new_mutex<CaptureTtSt>(CaptureTtSt {
+        probe: bloodpool.telemetry.TelltaleSocketInfo { exists: true, is_socket: true, dir_mode: bloodpool.telemetry.REQUIRED_DIR_MODE },
+        payloads: Vec.new<str>(),
+    })
+}
+fn drop_capture_tt(move s: std.sync.Shared<std.sync.Mutex<CaptureTtSt>>) { std.sync.Shared.release_mutex<CaptureTtSt>(move s) }
+layer CaptureTt(move sh: std.sync.Shared<std.sync.Mutex<CaptureTtSt>>): bloodpool.telemetry.TelltaleTransport {
+    defer drop_capture_tt(move sh)
+    fn probe_socket(_path: str) -> bloodpool.telemetry.TelltaleSocketInfo { sh.with_mutex { st => st.probe } }
+    fn connect(_path: str) -> u64 fails { bloodpool.telemetry.TelltaleTransportError } { 1u64 }
+    fn write_chunk(_cid: u64, bytes: [u8]) -> u64 fails { bloodpool.telemetry.TelltaleTransportError } {
+        sh.with_mutex { mut st => st.payloads.push(std.text.from_utf8_slice(bytes) catch { _ => "" }); bytes.len() }
+    }
+    fn read_chunk(_cid: u64, _max: u64) -> Vec<u8> fails { bloodpool.telemetry.TelltaleTransportError } { std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}") }
+    fn close(_cid: u64) {}
+}
+
+struct LiveStackSt {
+    cfg: bloodpool.model.GatewayConfig, router: bloodpool.routing.FailoverRouter, pool: bloodpool.pool.SessionPool,
+    dedup: bloodpool.providers.ResponseIdDedup, egress: bloodpool.security.EgressPolicy, primary_name: str,
+    calls_by_provider: Map<str, u64>, last_seen_content: str, duplicate_ids: u64, now_ns: u64,
+    cred_probe: str, has_cred: bool, wipes_verified: u64,
+}
+fn drop_live_stack(move s: std.sync.Shared<std.sync.Mutex<LiveStackSt>>) { std.sync.Shared.release_mutex<LiveStackSt>(move s) }
+
+fn mk_provider(name: str, host: str, residency: bloodpool.model.DataResidency, priority: u64, fallbacks: Vec<str>) -> bloodpool.model.ProviderProfile {
+    bloodpool.model.ProviderProfile {
+        name: name.clone(), kind: .OpenAiCompat, endpoint: "https://${host}", command: "", args: Vec.new<str>(),
+        model: "shared-m1", cred_env: .None, headers: Map.new<str, str>(), residency, zero_retention: true,
+        no_training: true, priority, fallbacks: fallbacks.clone(), enabled: true,
+        rate_limit: bloodpool.model.RateLimitConfig { rpm: 100_000u64, tpm: 10_000_000u64, max_concurrency: 16u64 },
+        timeouts: bloodpool.model.TimeoutConfig { connect_ms: 2_000u64, first_token_ms: 5_000u64, request_ms: 15_000u64 },
+    }
+}
+
+fn mk_three_tier_cfg() -> bloodpool.model.GatewayConfig {
+    let p0 = mk_provider("prim", "prim.example.test", .Au, 0u64, ["sec", "tert"])
+    let p1 = mk_provider("sec", "sec.example.test", .Au, 1u64, ["tert"])
+    let p2 = mk_provider("tert", "tert.example.test", .Au, 2u64, Vec.new<str>())
+    bloodpool.model.GatewayConfig {
+        socket_path: "/run/user/1000/bloodpool/gw.sock", telltale_uds: .None, telltale_enabled: true,
+        default_policy: bloodpool.model.ZdrPolicy.strict_au(),
+        allowed_hosts: ["prim.example.test", "sec.example.test", "tert.example.test"],
+        max_body_bytes: 16_384u64, max_pool_sessions: 16u64, providers: [p0, p1, p2],
+    }
+}
+
+fn mk_live_stack(
+    cfg: bloodpool.model.GatewayConfig, primary_name: str, breaker: bloodpool.routing.BreakerConfig, cred_probe: str, has_cred: bool,
+) -> std.sync.Shared<std.sync.Mutex<LiveStackSt>> fails { GatewayBackendError } {
+    let router = bloodpool.routing.FailoverRouter.new(cfg, breaker) catch { e => fail GatewayBackendError { status: 500u16, code: "router", message: std.text.show(e) } }
+    let sess_pool = bloodpool.pool.SessionPool.new(bloodpool.pool.SessionPoolConfig { max_total_sessions: 16u64, max_sessions_per_provider: 16u64 }) catch { e => fail GatewayBackendError { status: 500u16, code: "pool", message: std.text.show(e) } }
+    sess_pool.register_from_config(cfg) catch { e => fail GatewayBackendError { status: 500u16, code: "pool", message: std.text.show(e) } }
+    let egress = bloodpool.security.EgressPolicy { allowed_hosts: cfg.allowed_hosts.clone(), zdr: cfg.default_policy, allow_loopback: true, require_https: false }
+    std.sync.Shared.new_mutex<LiveStackSt>(LiveStackSt {
+        cfg: cfg.clone(), router, pool: sess_pool, dedup: bloodpool.providers.ResponseIdDedup.new(64u64), egress, primary_name: primary_name.clone(),
+        calls_by_provider: Map.new<str, u64>(), last_seen_content: "", duplicate_ids: 0u64, now_ns: 1_000u64, cred_probe: cred_probe.clone(), has_cred, wipes_verified: 0u64,
+    })
+}
+
+fn find_prof(cfg: bloodpool.model.GatewayConfig, name: str) -> Option<bloodpool.model.ProviderProfile> {
+    for p in cfg.providers { if p.name == name { return .Some(p.clone()) } }
+    .None
+}
+fn inc_call(mut m: Map<str, u64>, name: str) { let prev: u64 = m.get_view(name) ?? 0u64; m.insert(name.clone(), prev + 1u64) }
+fn buffer_all_zero(bs: [u8]) -> bool { let ok = true; for b in bs { if b != 0u8 { ok = false } }; ok }
+fn synthetic_probe(tag: str, tail: str) -> str { let out: str = tag.clone(); out.push("-"); out.push(tail); out }
+fn synthetic_cred_frag() -> str { let out: str = "s"; out.push("k-"); out.push("failoverprobe0123456789abcdef"); out }
+fn ok_json_body(resp_id: str, text: str) -> str {
+    "{\"id\":\"${resp_id}\",\"model\":\"shared-m1\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"${text}\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":4,\"prompt_tokens_details\":{\"cached_tokens\":3}}}"
+}
+fn stub_route(status: u16, body: str) -> http.StubRoute {
+    let hdrs = http.ClientHeaders.new(); hdrs.set("content-type", "application/json") catch { _ => () }
+    http.StubRoute.ok(http.Method.Post, http.StubMatch.Exact { path: "/v1/chat/completions" }, status, hdrs, std.bytes.of_str(body))
+}
+fn req_bytes(method: str, path: str, client_id: str, body: str) -> Vec<u8> {
+    let cid_hdr: str = if client_id.is_empty() { "" } else { "X-Client-Id: ${client_id}\r\n" }
+    std.bytes.of_str("${method} ${path} HTTP/1.1\r\nHost: localhost\r\n${cid_hdr}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}")
+}
+fn chat_payload(prompt: str) -> str { "{\"model\":\"shared-m1\",\"messages\":[{\"role\":\"user\",\"content\":${std.json.encode<str>(prompt)}}],\"max_tokens\":16}" }
+fn status_of_http(resp: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(3u64)
+    if resp.len() >= 12u64 { for i in 9u64..12u64 { out.push_byte(resp.byte(i)) } }
+    out.to_str() catch { _ => "" }
+}
+fn peer_me() -> PeerIdentity { let uid: u32 = std.os.current_euid() ?? 1000u32; PeerIdentity { uid, gid: uid, pid: .Some(1234i32) } }
+fn daemon_cfg(sock_path: str, max_clients: u64, max_reqs: u64) -> GatewayServerConfig {
+    GatewayServerConfig {
+        socket_path: sock_path.clone(), allowed_uids: [std.os.current_euid() ?? 1000u32],
+        max_body_bytes: 8_192u64, max_head_bytes: 1_024u64, max_headers: 16u64, max_clients,
+        budget: ClientBudgetConfig { max_requests: max_reqs, max_tokens: 100_000u64, max_cost_micros: 10_000_000u64, window_ns: 60_000u64 },
+        loop_breaker: LoopBreakerConfig { max_repeats: 3u64, window_ns: 10_000u64, cooldown_ns: 5_000u64 },
+        default_policy: bloodpool.model.ZdrPolicy.strict_au(),
+    }
+}
+fn test_tt_cfg() -> bloodpool.telemetry.TelltaleConfig {
+    bloodpool.telemetry.TelltaleConfig { enabled: true, socket_path: "/run/user/1000/telltale/telltale.sock", timeout_ms: 50u64, max_polls: 4u64, require_0700_dir: true, max_response_bytes: 1_024u64 }
+}
+fn test_breaker(fail_thr: u64, quota_thr: u64) -> bloodpool.routing.BreakerConfig {
+    bloodpool.routing.BreakerConfig {
+        failure_threshold: fail_thr, half_open_max_probes: 1u64, half_open_successes: 2u64,
+        cooldown_ns: 1_000u64, rolling_window_ns: 5_000u64, quota_window_threshold: quota_thr, quota_cooldown_ns: 2_000u64,
+    }
+}
+
+fn dispatch_via_stack(mut st: LiveStackSt, req: bloodpool.model.ChatRequest) -> ChatExecution needs { http.Client } fails { GatewayBackendError } {
+    let ts: u64 = st.now_ns
+    let dec = st.router.route(st.primary_name, req, 24u64, ts) catch { e => fail GatewayBackendError { status: 503u16, code: "route_exhausted", message: std.text.show(e) } }
+    let .Some(prof) = find_prof(st.cfg, dec.provider) else { fail GatewayBackendError { status: 500u16, code: "missing_prof", message: "provider absent" } }
+    inc_call(mut st.calls_by_provider, prof.name)
+    st.last_seen_content = if req.messages.is_empty() { "" } else { req.messages[0].content.clone() }
+    let lease = st.pool.acquire_for_request(req, prof.name, ts) catch { e => fail GatewayBackendError { status: 503u16, code: "pool_full", message: std.text.show(e) } }
+    let acfg = bloodpool.providers.HttpAdapterConfig.from_profile(prof) catch { e => { st.pool.release(move lease, false, ts); fail GatewayBackendError { status: 500u16, code: "cfg", message: std.text.show(e) } } }
+    let cred_opt: Option<bloodpool.model.SecretCredential> = if st.has_cred {
+        let staging: Vec<u8> = std.bytes.of_str(st.cred_probe)
+        let c = bloodpool.model.SecretCredential.from_mut(prof.name, mut staging)
+        assert(buffer_all_zero(staging.view_of())); st.wipes_verified = st.wipes_verified + 1u64; .Some(c)
+    } else { .None }
+    let res = try { bloodpool.providers.execute_chat(acfg, req, cred_opt, st.egress, mut st.dedup)? }
+    if move cred_opt is .Some(c) {
+        bloodpool.model.SecretCredential.zeroize(mut c)
+        assert(bloodpool.model.SecretCredential.with_bytes<bool>(c, { bs => buffer_all_zero(bs) }))
+        bloodpool.model.SecretCredential.wipe(move c); st.wipes_verified = st.wipes_verified + 1u64
+    }
+    match res {
+        .Ok(outcome) => {
+            if outcome.duplicate_response_id { st.duplicate_ids = st.duplicate_ids + 1u64 }
+            st.pool.release(move lease, true, ts)
+            let _ = st.router.record_success(prof.name, ts) catch { _ => .Closed }
+            let _ = st.pool.record_probe(prof.name, true, 12u64, ts) catch { _ => .Unhealthy }
+            ChatExecution { response: outcome.response, failover_count: if dec.is_fallback { 1u64 } else { 0u64 } }
+        },
+        .Err(bloodpool.providers.AdapterError.HttpStatus { status, message, .. }) => {
+            st.pool.release(move lease, false, ts)
+            let http_st: u16 = if status == 0u16 { 502u16 } else { status }
+            let opt_st: Option<u16> = if status == 0u16 { .None } else { .Some(status) }
+            let _ = st.router.record_failure(prof.name, bloodpool.routing.ProviderFailureInput { status_code: opt_st, message: message.clone() }, ts) catch { _ => fail GatewayBackendError { status: http_st, code: "upstream_http", message: message.clone() } }
+            let _ = st.pool.record_probe(prof.name, false, 0u64, ts) catch { _ => .Unhealthy }
+            fail GatewayBackendError { status: http_st, code: "upstream_http", message: message.clone() }
+        },
+        .Err(e) => { st.pool.release(move lease, false, ts); fail GatewayBackendError { status: 502u16, code: "adapter", message: std.text.show(e) } },
+    }
+}
+
+layer LiveStackBackend(move sh: std.sync.Shared<std.sync.Mutex<LiveStackSt>>): GatewayBackend needs { http.Client } {
+    defer drop_live_stack(move sh)
+    fn chat(req: bloodpool.model.ChatRequest) -> ChatExecution fails { GatewayBackendError } { sh.with_mutex { mut st => dispatch_via_stack(mut st, req)? } }
+    fn acp(_raw: str, _cid: str) -> str fails { GatewayBackendError } { "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}" }
+    fn status_json() -> str { sh.with_mutex { st => "{\"failovers_total\":${st.router.total_failovers()},\"duplicate_ids\":${st.duplicate_ids},\"wipes_verified\":${st.wipes_verified}}" } }
+    fn health_json() -> (bool, str) { (true, "{\"status\":\"ok\"}") }
+}
+
+test "three-tier 429 cascade trips rate-limit and quota breakers, emits Telltale, and redacts DLP" {
+    let cred_val = synthetic_probe("bpcred", "9482zeta")
+    let dlp_val = synthetic_cred_frag()
+    let st_sh = mk_live_stack(mk_three_tier_cfg(), "prim", test_breaker(2u64, 3u64), cred_val, true)?
+    let clk = new_det_clock(10_000u64, 50u64); let tt = new_capture_tt()
+    let d = GatewayDaemon.new(daemon_cfg("/run/user/1000/bloodpool/gw.sock", 8u64, 64u64), test_tt_cfg())
+    let s429_rl = http.ClientStubConfig.empty().with_route(stub_route(429u16, "{\"error\":\"rate limit\"}"))
+    let s429_q = http.ClientStubConfig.empty().with_route(stub_route(429u16, "{\"error\":\"insufficient_quota\"}"))
+    let s200 = http.ClientStubConfig.empty().with_route(stub_route(200u16, ok_json_body("resp-tert-1", "tertiary-ok")))
+
+    let (d1, r1, r2) = provide { DetClock(move clk.share()), CaptureTt(move tt.share()), http.Client.Stub(s429_rl), LiveStackBackend(move st_sh.share()) } {
+        let (da, ra) = d.handle_http_bytes(peer_me(), req_bytes("POST", PATH_CHAT_COMPLETIONS, "c1", chat_payload("use ${dlp_val} one")).view_of())
+        let (db, rb) = da.handle_http_bytes(peer_me(), req_bytes("POST", PATH_CHAT_COMPLETIONS, "c1", chat_payload("use ${dlp_val} two")).view_of())
+        (db, ra, rb)
+    }
+    assert(status_of_http(r1) == "429" && status_of_http(r2) == "429" && !r1.contains(cred_val) && !r1.contains(dlp_val))
+    let (d2, r3) = provide { DetClock(move clk.share()), CaptureTt(move tt.share()), http.Client.Stub(s429_q), LiveStackBackend(move st_sh.share()) } {
+        d1.handle_http_bytes(peer_me(), req_bytes("POST", PATH_CHAT_COMPLETIONS, "c1", chat_payload("use ${dlp_val} three")).view_of())
+    }
+    assert(status_of_http(r3) == "429")
+    let (d3, r4, r5) = provide { DetClock(move clk.share()), CaptureTt(move tt.share()), http.Client.Stub(s200), LiveStackBackend(move st_sh.share()) } {
+        let (da, ra) = d2.handle_http_bytes(peer_me(), req_bytes("POST", PATH_CHAT_COMPLETIONS, "c1", chat_payload("use ${dlp_val} four")).view_of())
+        let (db, rb) = da.handle_http_bytes(peer_me(), req_bytes("POST", PATH_CHAT_COMPLETIONS, "c1", chat_payload("use ${dlp_val} five")).view_of())
+        (db, ra, rb)
+    }
+    assert(status_of_http(r4) == "200" && r4.contains("\"provider\":\"tert\"") && r4.contains("tertiary-ok"))
+    assert(status_of_http(r5) == "200" && r5.contains("\"provider\":\"tert\"") && !r4.contains(cred_val) && !r4.contains(dlp_val))
+    assert(d3.stats().dlp_redactions == 5u64 && d3.stats().telltale_emitted == 2u64)
+
+    let (pc, sc, tc, dc, wipes, seen, fo) = st_sh.with_mutex { st =>
+        (st.calls_by_provider.get_view("prim") ?? 0u64, st.calls_by_provider.get_view("sec") ?? 0u64, st.calls_by_provider.get_view("tert") ?? 0u64,
+         st.duplicate_ids, st.wipes_verified, st.last_seen_content.clone(), st.router.total_failovers())
+    }
+    assert(pc == 2u64 && sc == 1u64 && tc == 2u64 && dc == 1u64 && fo == 3u64 && wipes == 10u64)
+    assert(!seen.contains(dlp_val) && seen.contains(bloodpool.model.REDACTED_VALUE))
+    let tt_pay = tt.with_mutex { st => if st.payloads.is_empty() { "" } else { st.payloads[0].clone() } }
+    assert(tt_pay.contains(bloodpool.telemetry.METRIC_FAILOVER_TOTAL) && !tt_pay.contains(cred_val) && !tt_pay.contains(dlp_val))
+    drop_live_stack(move st_sh); drop_capture_tt(move tt); drop_det_clock(move clk)
+}
+
+test "400 with quota wording does not trip breaker and cross-region fallback is blocked" {
+    let cfg = bloodpool.model.GatewayConfig {
+        socket_path: "/run/user/1000/bloodpool/gw.sock", telltale_uds: .None, telltale_enabled: false,
+        default_policy: bloodpool.model.ZdrPolicy.strict_au(), allowed_hosts: ["prim.example.test", "sec.example.test"],
+        max_body_bytes: 16_384u64, max_pool_sessions: 8u64,
+        providers: [mk_provider("prim-au", "prim.example.test", .Au, 0u64, ["fb-us"]), mk_provider("fb-us", "sec.example.test", .Us, 1u64, Vec.new<str>())],
+    }
+    let st_sh = mk_live_stack(cfg, "prim-au", test_breaker(2u64, 2u64), "", false)?
+    let clk = new_det_clock(1_000u64, 10u64); let tt = new_capture_tt()
+    let d = GatewayDaemon.new(daemon_cfg("/run/user/1000/bloodpool/gw.sock", 8u64, 64u64), bloodpool.telemetry.TelltaleConfig.disabled())
+    let s400 = http.ClientStubConfig.empty().with_route(stub_route(400u16, "{\"error\":\"insufficient_quota invalid arg\"}"))
+    let s429 = http.ClientStubConfig.empty().with_route(stub_route(429u16, "{\"error\":\"insufficient_quota\"}"))
+
+    // Two 400s match failure_threshold/quota_window_threshold (2) without tripping breaker or pool unhealthy_threshold (3).
+    let (d1, r1, r2) = provide { DetClock(move clk.share()), CaptureTt(move tt.share()), http.Client.Stub(s400), LiveStackBackend(move st_sh.share()) } {
+        let (da, ra) = d.handle_http_bytes(peer_me(), req_bytes("POST", PATH_CHAT_COMPLETIONS, "z1", chat_payload("a")).view_of())
+        let (db, rb) = da.handle_http_bytes(peer_me(), req_bytes("POST", PATH_CHAT_COMPLETIONS, "z1", chat_payload("b")).view_of())
+        (db, ra, rb)
+    }
+    assert(status_of_http(r1) == "400" && status_of_http(r2) == "400")
+    assert(st_sh.with_mutex { mut st => st.router.breaker_state("prim-au", 1_000u64) } == .Some(.Closed))
+    let (_, r4, r5) = provide { DetClock(move clk.share()), CaptureTt(move tt.share()), http.Client.Stub(s429), LiveStackBackend(move st_sh.share()) } {
+        let (da, ra) = d1.handle_http_bytes(peer_me(), req_bytes("POST", PATH_CHAT_COMPLETIONS, "z2", chat_payload("d")).view_of())
+        let (db, rb) = da.handle_http_bytes(peer_me(), req_bytes("POST", PATH_CHAT_COMPLETIONS, "z2", chat_payload("e")).view_of())
+        (db, ra, rb)
+    }
+    assert(status_of_http(r4) == "429" && status_of_http(r5) == "503")
+    assert(st_sh.with_mutex { st => st.calls_by_provider.get_view("fb-us") ?? 0u64 } == 0u64)
+    drop_live_stack(move st_sh); drop_capture_tt(move tt); drop_det_clock(move clk)
+}
+
+test "half-open breaker re-opens on failed probe and closes after two successes" {
+    let st_sh = mk_live_stack(mk_three_tier_cfg(), "prim", test_breaker(1u64, 5u64), "", false)?
+    let clk = new_det_clock(1_000u64, 10u64); let tt = new_capture_tt()
+    let d = GatewayDaemon.new(daemon_cfg("/run/user/1000/bloodpool/gw.sock", 8u64, 64u64), bloodpool.telemetry.TelltaleConfig.disabled())
+    let s429 = http.ClientStubConfig.empty().with_route(stub_route(429u16, "{\"error\":\"rate limit\"}"))
+    let s200 = http.ClientStubConfig.empty().with_route(stub_route(200u16, ok_json_body("resp-ho", "prim-recovered")))
+
+    let (d1, r_trip) = provide { DetClock(move clk.share()), CaptureTt(move tt.share()), http.Client.Stub(s429.clone()), LiveStackBackend(move st_sh.share()) } {
+        d.handle_http_bytes(peer_me(), req_bytes("POST", PATH_CHAT_COMPLETIONS, "h1", chat_payload("p1")).view_of())
+    }
+    assert(status_of_http(r_trip) == "429")
+    st_sh.with_mutex { mut st => st.now_ns = 2_000u64 }
+    let (d2, r_reopen) = provide { DetClock(move clk.share()), CaptureTt(move tt.share()), http.Client.Stub(s429), LiveStackBackend(move st_sh.share()) } {
+        d1.handle_http_bytes(peer_me(), req_bytes("POST", PATH_CHAT_COMPLETIONS, "h1", chat_payload("p2")).view_of())
+    }
+    assert(status_of_http(r_reopen) == "429")
+    assert(st_sh.with_mutex { mut st => st.router.breaker_state("prim", 2_500u64) } == .Some(.Open))
+    st_sh.with_mutex { mut st => st.now_ns = 3_000u64 }
+    let (_, r_ok1, r_ok2) = provide { DetClock(move clk.share()), CaptureTt(move tt.share()), http.Client.Stub(s200), LiveStackBackend(move st_sh.share()) } {
+        let (da, ra) = d2.handle_http_bytes(peer_me(), req_bytes("POST", PATH_CHAT_COMPLETIONS, "h2", chat_payload("p3")).view_of())
+        let (db, rb) = da.handle_http_bytes(peer_me(), req_bytes("POST", PATH_CHAT_COMPLETIONS, "h2", chat_payload("p4")).view_of())
+        (db, ra, rb)
+    }
+    assert(status_of_http(r_ok1) == "200" && r_ok1.contains("\"provider\":\"prim\""))
+    assert(status_of_http(r_ok2) == "200" && r_ok2.contains("\"provider\":\"prim\""))
+    assert(st_sh.with_mutex { mut st => st.router.breaker_state("prim", 3_000u64) } == .Some(.Closed))
+    drop_live_stack(move st_sh); drop_capture_tt(move tt); drop_det_clock(move clk)
+}
+
+test "multi-client burst load enforces eviction, budgets, and loop-breaker isolation" {
+    let st_sh = mk_live_stack(mk_three_tier_cfg(), "prim", bloodpool.routing.BreakerConfig.default(), "", false)?
+    let clk = new_det_clock(10_000u64, 10u64); let tt = new_capture_tt()
+    let d = GatewayDaemon.new(daemon_cfg("/run/user/1000/bloodpool/gw.sock", 4u64, 4u64), bloodpool.telemetry.TelltaleConfig.disabled())
+    let s200 = http.ClientStubConfig.empty().with_route(stub_route(200u16, ok_json_body("resp-load", "ok")))
+    let loop_body = chat_payload("identical loop burst prompt")
+
+    let final_d = provide { DetClock(move clk.share()), CaptureTt(move tt.share()), http.Client.Stub(s200), LiveStackBackend(move st_sh.share()) } {
+        let (da, lp1) = d.handle_http_bytes(peer_me(), req_bytes("POST", PATH_CHAT_COMPLETIONS, "looper", loop_body).view_of())
+        let (db, lp2) = da.handle_http_bytes(peer_me(), req_bytes("POST", PATH_CHAT_COMPLETIONS, "looper", loop_body).view_of())
+        let (cur, lp3) = db.handle_http_bytes(peer_me(), req_bytes("POST", PATH_CHAT_COMPLETIONS, "looper", loop_body).view_of())
+        assert(status_of_http(lp1) == "200" && status_of_http(lp2) == "200" && status_of_http(lp3) == "429")
+        for ci in 0u64..8u64 {
+            for ri in 0u64..4u64 {
+                let (next_d, resp) = cur.handle_http_bytes(peer_me(), req_bytes("POST", PATH_CHAT_COMPLETIONS, "worker-${ci}", chat_payload("burst-${ci}-${ri}")).view_of())
+                assert(status_of_http(resp) == "200"); cur = next_d
+            }
+        }
+        let (dd, r_bud) = cur.handle_http_bytes(peer_me(), req_bytes("POST", PATH_CHAT_COMPLETIONS, "worker-7", chat_payload("over-budget")).view_of())
+        assert(status_of_http(r_bud) == "429" && r_bud.contains("budget_exceeded")); dd
+    }
+    let gs = final_d.guard.stats()
+    assert(gs.tracked_clients == 4u64 && gs.evictions == 5u64 && gs.budget_rejects == 1u64)
+    assert(final_d.stats().loop_trips == 1u64 && final_d.stats().chat_requests == 36u64)
+    drop_live_stack(move st_sh); drop_capture_tt(move tt); drop_det_clock(move clk)
+}
+
+test "hardened 0700 UDS socket serves sequential multi-provider 429 failover end-to-end" {
+    let st_sh = mk_live_stack(mk_three_tier_cfg(), "prim", test_breaker(1u64, 2u64), synthetic_probe("udscred", "3310"), true)?
+    provide { std.sys.Host } {
+        let (p, n) = std.sys.Fs.temp_seed("bp-fo-uds")
+        let dir: str = "/tmp/bp-fo-uds-${p}-${n}"; let sock: str = "${dir}/gw.sock"
+        let cfg_gw = daemon_cfg(sock, 8u64, 32u64)
+        let .Ok(fd) = try { listen_hardened(cfg_gw)? } else { drop_live_stack(move st_sh); assert(false); return }
+        let .Ok(st_dir) = try { std.sys.Fs.stat(dir)? } else { std.sys.Net.close_quiet(move fd); drop_live_stack(move st_sh); assert(false); return }
+        assert(bloodpool.telemetry.is_0700_safe(st_dir.mode))
+        let clk = new_det_clock(1_000u64, 25u64); let tt = new_capture_tt()
+        let d = GatewayDaemon.new(cfg_gw, test_tt_cfg())
+        let s429 = http.ClientStubConfig.empty().with_route(stub_route(429u16, "{\"error\":\"rate limit\"}"))
+        let s200 = http.ClientStubConfig.empty().with_route(stub_route(200u16, ok_json_body("resp-uds", "uds-fb-ok")))
+
+        let .Ok(c1) = try { std.sys.Unix.connect(sock)? } else { std.sys.Net.close_quiet(move fd); assert(false); return }
+        let _ = try { std.sys.Net.send(c1, req_bytes("POST", PATH_CHAT_COMPLETIONS, "u1", chat_payload("hit-429")).view_of())? }
+        let _ = try { std.sys.Net.shutdown_write(c1)? }
+        let d1 = provide { DetClock(move clk.share()), CaptureTt(move tt.share()), http.Client.Stub(s429), LiveStackBackend(move st_sh.share()) } { GatewayDaemon.serve_listener(move d, fd, 1u64) }
+        let b1 = std.bytes.Bytes.with_capacity(1_024u64); let _ = try { std.sys.Net.recv_upto(c1, mut b1, 1_024u64)? }
+        assert(status_of_http(b1.to_str() catch { _ => "" }) == "429"); std.sys.Net.close_quiet(move c1)
+
+        let .Ok(c2) = try { std.sys.Unix.connect(sock)? } else { std.sys.Net.close_quiet(move fd); assert(false); return }
+        let _ = try { std.sys.Net.send(c2, req_bytes("POST", PATH_CHAT_COMPLETIONS, "u1", chat_payload("hit-fb")).view_of())? }
+        let _ = try { std.sys.Net.shutdown_write(c2)? }
+        let d2 = provide { DetClock(move clk.share()), CaptureTt(move tt.share()), http.Client.Stub(s200), LiveStackBackend(move st_sh.share()) } { GatewayDaemon.serve_listener(move d1, fd, 1u64) }
+        let b2 = std.bytes.Bytes.with_capacity(2_048u64); let _ = try { std.sys.Net.recv_upto(c2, mut b2, 2_048u64)? }
+        let r2_txt: str = b2.to_str() catch { _ => "" }
+        assert(status_of_http(r2_txt) == "200" && r2_txt.contains("\"provider\":\"sec\"") && r2_txt.contains("uds-fb-ok"))
+        assert(d2.stats().telltale_emitted == 1u64)
+        std.sys.Net.close_quiet(move c2); std.sys.Net.close_quiet(move fd)
+        drop_live_stack(move st_sh); drop_capture_tt(move tt); drop_det_clock(move clk)
+        let _ = try { std.sys.Fs.remove_tree(dir)? }
+    }
+}
+
+test "std.crypto.Secret from_mut, zeroize, wipe, and Show/Json redaction leave zero residual bytes" {
+    let probe_val: str = synthetic_probe("wipecheck", "5501omega")
+    let raw_src: Vec<u8> = std.bytes.of_str(probe_val)
+    let raw_secret: std.crypto.Secret<Vec<u8>> = std.crypto.Secret.from_mut<Vec<u8>>(mut raw_src)
+    assert(buffer_all_zero(raw_src.view_of()))
+    let shown_raw: str = std.text.show(raw_secret)
+    assert(shown_raw.contains(bloodpool.model.REDACTED_VALUE) && !shown_raw.contains(probe_val))
+    std.crypto.Secret.zeroize<Vec<u8>>(mut raw_secret)
+    assert(std.crypto.Secret.with_bytes<Vec<u8>, bool>(raw_secret, { bs => buffer_all_zero(bs) }))
+    std.crypto.Secret.wipe<Vec<u8>>(move raw_secret)
+
+    let staging: Vec<u8> = std.bytes.of_str(probe_val)
+    let cred = bloodpool.model.SecretCredential.from_mut("prim-custody", mut staging)
+    assert(buffer_all_zero(staging.view_of()))
+    assert(!std.text.show(cred).contains(probe_val) && !bloodpool.model.SecretCredential.to_redacted_json(cred).contains(probe_val))
+    let try_err: bool = try {
+        let _ = bloodpool.model.SecretCredential.with_bytes_try<u64>(cred, { _ => fail GatewayBackendError { status: 429u16, code: "rl", message: "redacted" } })?
+        false
+    } catch { _ => true }
+    assert(try_err)
+    bloodpool.model.SecretCredential.zeroize(mut cred)
+    assert(bloodpool.model.SecretCredential.with_bytes<bool>(cred, { bs => buffer_all_zero(bs) }))
+    bloodpool.model.SecretCredential.wipe(move cred)
+
+    let txt_buf: str = synthetic_probe("hdrbuf", "7712delta")
+    std.text.zeroize(mut txt_buf)
+    assert(buffer_all_zero(std.bytes.of_str(txt_buf).view_of()))
+}
