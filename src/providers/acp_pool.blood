@@ -1,0 +1,450 @@
+/// Persistent warm ACP v1 JSON-RPC 2.0 (`pkg/jsonrpc`) stdio worker pool.
+/// Enforces `own_group: true` process-group isolation and `SIGKILL(-pgid)` teardown via
+/// `std.sys.IoChild.abort`, with keep-alive reuse and bounded crash recycling.
+namespace bloodpool.providers
+
+pub const ACP_PROTOCOL_VERSION: u64 = 1u64
+pub const ACP_METHOD_INITIALIZE: str = "initialize"
+pub const ACP_METHOD_SESSION_NEW: str = "session/new"
+pub const ACP_METHOD_SESSION_PROMPT: str = "session/prompt"
+pub const ACP_CLIENT_NAME: str = "bloodpool"
+pub const ACP_CLIENT_VERSION: str = "0.1.0"
+pub const DEFAULT_MAX_FRAME_BYTES: u64 = 4_194_304u64
+pub const DEFAULT_MAX_SKIPPED_NOTIFICATIONS: u64 = 64u64
+
+/// Errors returned by [[AcpPool]] configuration, transport, framing, and RPC operations.
+@derive(Eq, Show)
+pub enum AcpError {
+    InvalidConfig { message: str }, SpawnFailed { message: str }, HandshakeFailed { message: str },
+    ProtocolMismatch { expected: u64, received: u64 }, JsonRpc { code: i32, message: str },
+    FrameTooLarge { limit: u64 }, WorkerCrashed { pid: u32, reason: str },
+    RecycleLimitReached { attempts: u64 }, Timeout { method: str },
+    PoolClosed, TooManyNotifications { limit: u64 }, Io { message: str },
+}
+
+/// Configuration for a persistent ACP v1 stdio worker pool.
+@derive(Eq, Show)
+pub struct AcpConfig {
+    pub command: str, pub args: Vec<str>, pub cwd: str = "", pub env: Option<Vec<str>> = .None,
+    pub max_workers: u64 = 4u64, pub max_frame_bytes: u64 = DEFAULT_MAX_FRAME_BYTES,
+    pub read_timeout_ns: u64 = 30_000_000_000u64, pub init_timeout_ns: u64 = 10_000_000_000u64,
+    pub idle_ttl_ns: u64 = 300_000_000_000u64, pub max_lifetime_ns: u64 = 3_600_000_000_000u64,
+    pub max_requests_per_worker: u64 = 0u64, pub max_crash_recycles: u64 = 2u64,
+    pub max_skipped_notifications: u64 = DEFAULT_MAX_SKIPPED_NOTIFICATIONS,
+}
+
+/// Handle identifying a spawned ACP worker process and its isolated process group.
+@derive(Copy, Eq, Show)
+pub struct AcpHandle { pub slot_id: u64, pub pid: u32, pub pgid: u32, pub own_group: bool }
+
+/// Outcome of a single JSON-RPC 2.0 call dispatched through [[AcpPool]].
+@derive(Eq, Show)
+pub struct AcpCallResult {
+    pub worker_pid: u32, pub pgid: u32, pub result_raw: str,
+    pub reused: bool, pub recycled_count: u64, pub notifications_skipped: u64,
+}
+
+/// Outcome of an ACP v1 `session/prompt` turn executed on a pooled worker.
+@derive(Eq, Show)
+pub struct AcpPromptResult {
+    pub session_id: str, pub worker_pid: u32, pub pgid: u32,
+    pub result_raw: str, pub reused: bool, pub recycled_count: u64,
+}
+
+/// Deterministic snapshot of [[AcpPool]] lifecycle, reuse, crash, and teardown counters.
+@derive(Copy, Eq, Show, std.Json)
+pub struct AcpPoolStats {
+    pub idle_workers: u64, pub max_workers: u64, pub spawned: u64,
+    pub warm_hits: u64, pub cold_misses: u64, pub crash_count: u64,
+    pub recycled_after_crash: u64, pub recycled_expired: u64, pub killed_groups: u64,
+    pub timeout_count: u64, pub init_failures: u64, pub notifications_skipped: u64,
+    pub closed: bool,
+}
+
+/// Capability service abstracting isolated ACP worker process groups and line-framed stdio.
+/// Implementations must spawn children with `own_group: true` and terminate `-pgid` with `SIGKILL`.
+pub service AcpTransport {
+    fn spawn(cfg: AcpConfig) -> AcpHandle fails { AcpError }
+    fn try_wait_exit(handle: AcpHandle) -> Option<i32> fails { AcpError }
+    fn write_frame(handle: AcpHandle, bytes: [u8]) fails { AcpError }
+    fn read_frame(handle: AcpHandle, timeout_ns: u64, max_bytes: u64) -> Option<str> fails { AcpError }
+    fn kill_group(handle: AcpHandle)
+}
+
+/// Returns hardened spawn options enforcing process-group isolation (`own_group: true`).
+/// Never detaches children so `std.sys.IoChild.abort` always signals `SIGKILL(-pgid)`.
+pub fn acp_spawn_options() -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true, detached: false }
+}
+
+priv fn has_ctl_or_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 { return true }
+    }
+    false
+}
+
+priv fn validate_env_entries(env: Vec<str>) fails { AcpError } {
+    for entry in env {
+        if has_ctl_or_nul(entry) { fail .InvalidConfig { message: "environment entry contains NUL or CR/LF" } }
+        let eq_pos: u64 = entry.find("=") catch { _ => fail .InvalidConfig { message: "environment entry missing '='" } }
+        if eq_pos == 0u64 { fail .InvalidConfig { message: "environment entry has empty name" } }
+    }
+}
+
+/// Validates [[AcpConfig]] fields before spawning any child process.
+pub fn AcpConfig.validate(cfg: AcpConfig) fails { AcpError } {
+    if cfg.command.trim().is_empty() { fail .InvalidConfig { message: "command must not be empty" } }
+    if has_ctl_or_nul(cfg.command) || has_ctl_or_nul(cfg.cwd) { fail .InvalidConfig { message: "command or cwd contains NUL or CR/LF" } }
+    for arg in cfg.args { if has_ctl_or_nul(arg) { fail .InvalidConfig { message: "argument contains NUL or CR/LF" } } }
+    if cfg.env is .Some(env_list) { validate_env_entries(env_list)? }
+    if cfg.max_workers == 0u64 || cfg.max_frame_bytes < 64u64 || cfg.read_timeout_ns == 0u64 || cfg.init_timeout_ns == 0u64 || cfg.max_skipped_notifications == 0u64 {
+        fail .InvalidConfig { message: "pool limits and timeouts must be positive (frame >= 64)" }
+    }
+}
+
+priv fn ms_to_ns(ms: u64, fallback_ns: u64) -> u64 {
+    if ms == 0u64 { return fallback_ns }
+    if ms > std.u64.MAX / 1_000_000u64 { std.u64.MAX } else { ms * 1_000_000u64 }
+}
+
+/// Builds an [[AcpConfig]] from a validated [[bloodpool.model.ProviderProfile]].
+pub fn AcpConfig.from_profile(p: bloodpool.model.ProviderProfile) -> AcpConfig fails { AcpError } {
+    if p.kind != .AcpStdio { fail .InvalidConfig { message: "provider '${p.name}' is not acp_stdio" } }
+    let cfg = AcpConfig {
+        command: p.command.clone(), args: p.args.clone(), max_workers: p.rate_limit.max_concurrency,
+        read_timeout_ns: ms_to_ns(p.timeouts.request_ms, 30_000_000_000u64),
+        init_timeout_ns: ms_to_ns(p.timeouts.connect_ms, 10_000_000_000u64),
+    }
+    AcpConfig.validate(cfg)?
+    cfg
+}
+
+/// Encodes ACP v1 `initialize` params JSON.
+pub fn encode_init_params() -> str { "{\"protocolVersion\":${ACP_PROTOCOL_VERSION},\"clientInfo\":{\"name\":${std.json.encode<str>(ACP_CLIENT_NAME)},\"version\":${std.json.encode<str>(ACP_CLIENT_VERSION)}}}" }
+/// Encodes ACP v1 `session/new` params JSON.
+pub fn encode_session_new_params(cwd: str) -> str { "{\"cwd\":${std.json.encode<str>(cwd)}}" }
+/// Encodes ACP v1 `session/prompt` params JSON carrying a single text content block.
+pub fn encode_session_prompt_params(session_id: str, text: str) -> str { "{\"sessionId\":${std.json.encode<str>(session_id)},\"prompt\":[{\"type\":\"text\",\"text\":${std.json.encode<str>(text)}}]}" }
+/// Encodes ACP v1 `session/cancel` params JSON.
+pub fn encode_session_cancel_params(session_id: str) -> str { "{\"sessionId\":${std.json.encode<str>(session_id)}}" }
+
+priv fn cursor_u64_field(raw: str, field: str) -> Option<u64> { try { .Some(std.json.Cursor.new(raw).field(field)?.as_u64()?) } catch { _ => .None } }
+priv fn cursor_str_field(raw: str, field: str) -> Option<str> { try { .Some(std.json.Cursor.new(raw).field(field)?.as_str()?) } catch { _ => .None } }
+
+priv fn extract_line(mut buf: std.bytes.Bytes, mut pos: u64, max_bytes: u64) -> Option<str> fails { AcpError } {
+    let total: u64 = buf.len()
+    for i in pos..total {
+        if buf.byte(i) == 10u8 {
+            let line_len: u64 = i - pos
+            if line_len > max_bytes { fail .FrameTooLarge { limit: max_bytes } }
+            let end_idx: u64 = if line_len > 0u64 && buf.byte(i - 1u64) == 13u8 { i - 1u64 } else { i }
+            let line: str = std.text.from_utf8_slice(buf.view_of()[pos..end_idx]) catch { _ => fail .Io { message: "worker emitted invalid UTF-8 frame" } }
+            if i + 1u64 >= total { buf.clear(); pos = 0u64 } else { pos = i + 1u64 }
+            return .Some(line)
+        }
+    }
+    if total - pos > max_bytes { fail .FrameTooLarge { limit: max_bytes } }
+    .None
+}
+
+priv fn compact_read_buf(mut buf: std.bytes.Bytes, mut pos: u64) {
+    if pos == 0u64 { return }
+    let total: u64 = buf.len()
+    if pos >= total { buf.clear(); pos = 0u64; return }
+    let rem = std.bytes.Bytes.with_capacity(total - pos)
+    rem.push_bytes(buf.view_of()[pos..total])
+    buf = move rem
+    pos = 0u64
+}
+
+priv linear struct OsChildSlot { priv slot_id: u64, priv child: std.sys.IoChild, priv pid_val: u32, priv read_buf: std.bytes.Bytes, priv read_pos: u64 }
+priv linear struct LiveTable { priv next_id: u64, priv slots: Vec<OsChildSlot> }
+
+priv fn map_io_err(e: std.sys.IoError, pid_val: u32, op: str) -> AcpError {
+    match e.kind {
+        .TimedOut => .Timeout { method: op.clone() },
+        .BrokenPipe => .WorkerCrashed { pid: pid_val, reason: "broken pipe during ${op}" },
+        _ => .Io { message: "${op} failed for ${e.path}" },
+    }
+}
+
+priv fn abort_os_slot(move s: OsChildSlot) needs { std.sys.Process } {
+    let OsChildSlot { child, .. } = move s
+    std.sys.IoChild.abort(move child) // Sends SIGKILL(-pgid) on POSIX when own_group: true.
+}
+
+priv fn restore_slots(mut tbl: LiveTable, move keep: Vec<OsChildSlot>) needs { std.sys.Process } {
+    while !keep.is_empty() { let k: OsChildSlot = keep.pop_linear() catch { _ => break }; tbl.slots.push_linear(move k) }
+    Vec.drain_with<OsChildSlot>(move keep, { move s => abort_os_slot(move s) })
+}
+
+priv fn take_os_slot(mut tbl: LiveTable, slot_id: u64) -> Option<OsChildSlot> needs { std.sys.Process } {
+    let keep: Vec<OsChildSlot> = Vec.new_linear<OsChildSlot>()
+    while !tbl.slots.is_empty() {
+        let s: OsChildSlot = tbl.slots.pop_linear() catch { _ => break }
+        if s.slot_id == slot_id { restore_slots(mut tbl, move keep); return .Some(move s) }
+        keep.push_linear(move s)
+    }
+    restore_slots(mut tbl, move keep)
+    .None
+}
+
+priv fn pop_live_slot(tbl_lock: std.sync.Mutex<LiveTable>, slot_id: u64) -> Option<OsChildSlot> needs { std.sys.Process } {
+    tbl_lock.with { mut tbl => take_os_slot(mut tbl, slot_id) }
+}
+priv fn push_live_slot(tbl_lock: std.sync.Mutex<LiveTable>, move slot: OsChildSlot) {
+    tbl_lock.with { mut tbl => tbl.slots.push_linear(move slot) }
+}
+priv fn new_live_lock() -> std.sync.Mutex<LiveTable> {
+    std.sync.Mutex.new(LiveTable { next_id: 1u64, slots: Vec.new_linear<OsChildSlot>() })
+}
+priv fn cleanup_live_lock(move tbl_lock: std.sync.Mutex<LiveTable>) needs { std.sys.Process } {
+    let LiveTable { next_id: _, slots } = std.sync.Mutex.into_inner(move tbl_lock)
+    Vec.drain_with<OsChildSlot>(move slots, { move s => abort_os_slot(move s) })
+}
+
+/// Production [[AcpTransport]] layer spawning OS children with `own_group: true`.
+/// Terminates worker process groups via `std.sys.IoChild.abort` (`SIGKILL(-pgid)` on POSIX)
+/// and reaps any lingering groups when the layer exits.
+pub layer LiveAcpTransport: AcpTransport needs { std.sys.Process } {
+    let tbl_lock: std.sync.Mutex<LiveTable> = new_live_lock()
+    defer cleanup_live_lock(move tbl_lock)
+
+    fn spawn(cfg: AcpConfig) -> AcpHandle fails { AcpError } {
+        AcpConfig.validate(cfg)?
+        let cmd = std.sys.Command { program: cfg.command.clone(), args: cfg.args.clone(), cwd: cfg.cwd.clone(), env: cfg.env.clone(), stdout: .Capture, stderr: .Capture, timeout_ns: 0u64 }
+        let child = std.sys.spawn_io(cmd, acp_spawn_options()) catch { e => fail .SpawnFailed { message: "failed to spawn '${e.path}'" } }
+        let pid_val: u32 = child.pid()
+        let slot_id: u64 = tbl_lock.with { mut tbl =>
+            let id: u64 = tbl.next_id; tbl.next_id = id + 1u64
+            tbl.slots.push_linear(OsChildSlot { slot_id: id, child: move child, pid_val, read_buf: std.bytes.Bytes.with_capacity(4_096u64), read_pos: 0u64 })
+            id
+        }
+        AcpHandle { slot_id, pid: pid_val, pgid: pid_val, own_group: true }
+    }
+    fn try_wait_exit(handle: AcpHandle) -> Option<i32> fails { AcpError } {
+        let .Some(slot) = pop_live_slot(tbl_lock, handle.slot_id) else { return .Some(-1i32) }
+        let res: Result<Option<std.sys.Exit>, std.sys.IoError> = try { slot.child.try_wait()? }
+        let pid_val: u32 = slot.pid_val; push_live_slot(tbl_lock, move slot)
+        match res {
+            .Err(e) => fail map_io_err(e, pid_val, "try_wait"), .Ok(.None) => .None,
+            .Ok(.Some(.Code { code })) => .Some(code.to_i32()),
+            .Ok(.Some(.Signal { number })) => .Some(0i32 - number.to_i32()),
+            .Ok(.Some(.Unknown)) => .Some(-1i32),
+        }
+    }
+    fn write_frame(handle: AcpHandle, bytes: [u8]) fails { AcpError } {
+        let .Some(slot) = pop_live_slot(tbl_lock, handle.slot_id) else { fail .WorkerCrashed { pid: handle.pid, reason: "worker handle missing" } }
+        let pid_val: u32 = slot.pid_val
+        let res: Result<(), std.sys.IoError> = try { slot.child.write_all(bytes)? }
+        push_live_slot(tbl_lock, move slot)
+        if res is .Err(e) { fail map_io_err(e, pid_val, "write_frame") }
+    }
+    fn read_frame(handle: AcpHandle, timeout_ns: u64, max_bytes: u64) -> Option<str> fails { AcpError } {
+        let .Some(slot) = pop_live_slot(tbl_lock, handle.slot_id) else { fail .WorkerCrashed { pid: handle.pid, reason: "worker handle missing" } }
+        let pid_val: u32 = slot.pid_val
+        let res: Result<Option<str>, AcpError> = try {
+            let out: Option<str> = .None
+            loop {
+                if extract_line(mut slot.read_buf, mut slot.read_pos, max_bytes)? is .Some(line) { out = .Some(line); break }
+                compact_read_buf(mut slot.read_buf, mut slot.read_pos)
+                let n: u64 = slot.child.read_stdout_within(mut slot.read_buf, timeout_ns) catch { e => fail map_io_err(e, pid_val, "read_frame") }
+                if n == 0u64 { break }
+                if slot.read_buf.len() > max_bytes + 1u64 { fail .FrameTooLarge { limit: max_bytes } }
+            }
+            out
+        }
+        push_live_slot(tbl_lock, move slot)
+        match move res { .Ok(v) => v, .Err(e) => fail e }
+    }
+    fn kill_group(handle: AcpHandle) {
+        let .Some(slot) = pop_live_slot(tbl_lock, handle.slot_id) else { return }
+        abort_os_slot(move slot)
+    }
+}
+
+priv struct WorkerSlot {
+    priv handle: AcpHandle, priv rpc: jsonrpc.Client, priv session_id: Option<str>,
+    priv session_cwd: str, priv created_at_ns: u64, priv last_used_at_ns: u64, priv request_count: u64,
+}
+
+/// Bounded persistent warm ACP v1 worker pool with process-group teardown and crash recycling.
+/// Structurally linear so callers must consume it via [[AcpPool.shutdown]] to prevent leaked groups.
+pub linear struct AcpPool {
+    priv config: AcpConfig, priv idle: Vec<WorkerSlot>,
+    priv spawned: u64, priv warm_hits: u64, priv cold_misses: u64, priv crash_count: u64,
+    priv recycled_after_crash: u64, priv recycled_expired: u64, priv killed_groups: u64,
+    priv timeout_count: u64, priv init_failures: u64, priv notifications_skipped: u64, priv closed: bool,
+}
+
+/// Creates a new empty [[AcpPool]] after validating `config`.
+pub fn AcpPool.new(move config: AcpConfig) -> AcpPool fails { AcpError } {
+    AcpConfig.validate(config)?
+    AcpPool { config, idle: Vec.new<WorkerSlot>(), spawned: 0u64, warm_hits: 0u64, cold_misses: 0u64, crash_count: 0u64, recycled_after_crash: 0u64, recycled_expired: 0u64, killed_groups: 0u64, timeout_count: 0u64, init_failures: 0u64, notifications_skipped: 0u64, closed: false }
+}
+
+/// Returns a deterministic snapshot of pool counters and idle worker count.
+pub fn AcpPool.stats(p: AcpPool) -> AcpPoolStats {
+    AcpPoolStats { idle_workers: p.idle.len(), max_workers: p.config.max_workers, spawned: p.spawned, warm_hits: p.warm_hits, cold_misses: p.cold_misses, crash_count: p.crash_count, recycled_after_crash: p.recycled_after_crash, recycled_expired: p.recycled_expired, killed_groups: p.killed_groups, timeout_count: p.timeout_count, init_failures: p.init_failures, notifications_skipped: p.notifications_skipped, closed: p.closed }
+}
+
+priv fn kill_slot(mut p: AcpPool, handle: AcpHandle) needs { AcpTransport } {
+    AcpTransport.kill_group(handle); p.killed_groups = p.killed_groups + 1u64
+}
+priv fn is_slot_expired(cfg: AcpConfig, slot: WorkerSlot, now_ns: u64) -> bool {
+    (cfg.max_requests_per_worker > 0u64 && slot.request_count >= cfg.max_requests_per_worker)
+        || (cfg.idle_ttl_ns > 0u64 && now_ns >= slot.last_used_at_ns && (now_ns - slot.last_used_at_ns) >= cfg.idle_ttl_ns)
+        || (cfg.max_lifetime_ns > 0u64 && now_ns >= slot.created_at_ns && (now_ns - slot.created_at_ns) >= cfg.max_lifetime_ns)
+}
+priv fn record_failure_kind(mut p: AcpPool, err: AcpError) {
+    match err { .WorkerCrashed { .. } => { p.crash_count = p.crash_count + 1u64 }, .Timeout { .. } => { p.timeout_count = p.timeout_count + 1u64 }, _ => () }
+}
+
+priv fn send_rpc_and_await(mut slot: WorkerSlot, cfg: AcpConfig, method: str, params_json: Option<str>, timeout_ns: u64) -> (str, u64) needs { AcpTransport } fails { AcpError } {
+    let frame = std.bytes.Bytes.with_capacity(128u64)
+    let req_id: jsonrpc.Id = slot.rpc.call_raw_into(method, params_json, mut frame) catch { e => fail .JsonRpc { code: e.code, message: e.message } }
+    frame.push_byte(10u8)
+    AcpTransport.write_frame(slot.handle, frame.view_of())?
+    let skipped: u64 = 0u64
+    loop {
+        let .Some(line) = AcpTransport.read_frame(slot.handle, timeout_ns, cfg.max_frame_bytes)? else { fail .WorkerCrashed { pid: slot.handle.pid, reason: "unexpected EOF waiting for ${method}" } }
+        if line.trim().is_empty() { continue }
+        match (jsonrpc.parse_message(line) catch { e => fail .JsonRpc { code: e.code, message: e.message } }) {
+            .Notification { .. } => {
+                skipped = skipped + 1u64
+                if skipped > cfg.max_skipped_notifications { fail .TooManyNotifications { limit: cfg.max_skipped_notifications } }
+            },
+            .Request { .. } => fail .JsonRpc { code: jsonrpc.ERR_INVALID_REQUEST, message: "unexpected peer request during '${method}'" },
+            .Response { .. } => {
+                let resps: Vec<jsonrpc.Response> = slot.rpc.receive(line) catch { e => fail .JsonRpc { code: e.code, message: e.message } }
+                if resps.len() != 1u64 || resps[0].id != req_id { fail .JsonRpc { code: jsonrpc.ERR_INVALID_REQUEST, message: "mismatched response id for '${method}'" } }
+                match resps[0].outcome {
+                    .Result { raw } => return (raw.clone(), skipped),
+                    .Error { error } => fail .JsonRpc { code: error.code, message: error.message.clone() },
+                }
+            },
+        }
+    }
+}
+
+priv fn spawn_and_init(mut p: AcpPool, now_ns: u64) -> WorkerSlot needs { AcpTransport } fails { AcpError } {
+    let handle: AcpHandle = AcpTransport.spawn(p.config)?
+    if !handle.own_group || handle.pgid == 0u32 {
+        kill_slot(mut p, handle); p.init_failures = p.init_failures + 1u64
+        fail .SpawnFailed { message: "worker transport refused own_group isolation" }
+    }
+    p.spawned = p.spawned + 1u64
+    let slot = WorkerSlot { handle, rpc: jsonrpc.Client.new(), session_id: .None, session_cwd: "", created_at_ns: now_ns, last_used_at_ns: now_ns, request_count: 0u64 }
+    match try { send_rpc_and_await(mut slot, p.config, ACP_METHOD_INITIALIZE, .Some(encode_init_params()), p.config.init_timeout_ns)? } {
+        .Err(err) => { kill_slot(mut p, slot.handle); p.init_failures = p.init_failures + 1u64; fail .HandshakeFailed { message: std.text.show(err) } },
+        .Ok((raw, skipped)) => {
+            p.notifications_skipped = p.notifications_skipped + skipped
+            let proto: u64 = cursor_u64_field(raw, "protocolVersion") ?? 0u64
+            if proto != ACP_PROTOCOL_VERSION { kill_slot(mut p, slot.handle); p.init_failures = p.init_failures + 1u64; fail .ProtocolMismatch { expected: ACP_PROTOCOL_VERSION, received: proto } }
+            slot
+        },
+    }
+}
+
+priv fn checkout_worker(mut p: AcpPool, now_ns: u64) -> (WorkerSlot, bool) needs { AcpTransport } fails { AcpError } {
+    while !p.idle.is_empty() {
+        let slot: WorkerSlot = p.idle.pop() catch { _ => break }
+        if is_slot_expired(p.config, slot, now_ns) { kill_slot(mut p, slot.handle); p.recycled_expired = p.recycled_expired + 1u64; continue }
+        match try { AcpTransport.try_wait_exit(slot.handle)? } {
+            .Ok(.None) => { p.warm_hits = p.warm_hits + 1u64; return (slot, true) },
+            _ => { kill_slot(mut p, slot.handle); p.crash_count = p.crash_count + 1u64; p.recycled_after_crash = p.recycled_after_crash + 1u64 },
+        }
+    }
+    p.cold_misses = p.cold_misses + 1u64
+    (spawn_and_init(mut p, now_ns)?, false)
+}
+
+priv fn checkin_worker(mut p: AcpPool, move slot: WorkerSlot, now_ns: u64) needs { AcpTransport } {
+    slot.last_used_at_ns = now_ns
+    let expired: bool = is_slot_expired(p.config, slot, now_ns)
+    if p.closed || p.idle.len() >= p.config.max_workers || expired {
+        if expired { p.recycled_expired = p.recycled_expired + 1u64 }
+        kill_slot(mut p, slot.handle); return
+    }
+    p.idle.push(move slot)
+}
+
+/// Dispatches a JSON-RPC 2.0 request to a warm worker (or spawns a fresh isolated worker).
+/// On transport crash, tears down `-pgid` with `SIGKILL` and recycles up to `max_crash_recycles`.
+pub fn AcpPool.call_raw(mut p: AcpPool, method: str, params_json: Option<str>, now_ns: u64) -> AcpCallResult needs { AcpTransport } fails { AcpError } {
+    if p.closed { fail .PoolClosed }
+    let attempt: u64 = 0u64
+    loop {
+        let (slot, reused) = checkout_worker(mut p, now_ns)?
+        let handle: AcpHandle = slot.handle
+        match try { send_rpc_and_await(mut slot, p.config, method, params_json, p.config.read_timeout_ns)? } {
+            .Ok((result_raw, skipped)) => {
+                slot.request_count = slot.request_count + 1u64
+                p.notifications_skipped = p.notifications_skipped + skipped
+                checkin_worker(mut p, move slot, now_ns)
+                return AcpCallResult { worker_pid: handle.pid, pgid: handle.pgid, result_raw, reused, recycled_count: attempt, notifications_skipped: skipped }
+            },
+            .Err(err) => {
+                kill_slot(mut p, handle); record_failure_kind(mut p, err)
+                if !(err is .WorkerCrashed { .. }) { fail err }
+                if attempt >= p.config.max_crash_recycles { fail .RecycleLimitReached { attempts: attempt + 1u64 } }
+                attempt = attempt + 1u64; p.recycled_after_crash = p.recycled_after_crash + 1u64
+            },
+        }
+    }
+}
+
+/// Executes an ACP v1 `session/prompt` turn, reusing the worker's cached `sessionId` for the same `cwd`.
+pub fn AcpPool.prompt(mut p: AcpPool, cwd: str, text: str, now_ns: u64) -> AcpPromptResult needs { AcpTransport } fails { AcpError } {
+    if p.closed { fail .PoolClosed }
+    let (slot, reused) = checkout_worker(mut p, now_ns)?
+    let handle: AcpHandle = slot.handle
+    let sid_res: Result<str, AcpError> = if slot.session_id is .Some(existing) && slot.session_cwd == cwd {
+        .Ok(existing.clone())
+    } else {
+        try {
+            let (raw_s, sk_s) = send_rpc_and_await(mut slot, p.config, ACP_METHOD_SESSION_NEW, .Some(encode_session_new_params(cwd)), p.config.read_timeout_ns)?
+            p.notifications_skipped = p.notifications_skipped + sk_s
+            let .Some(sid) = cursor_str_field(raw_s, "sessionId") else { fail .HandshakeFailed { message: "session/new missing sessionId" } }
+            if sid.trim().is_empty() { fail .HandshakeFailed { message: "session/new returned empty sessionId" } }
+            slot.session_id = .Some(sid.clone()); slot.session_cwd = cwd.clone(); sid
+        }
+    }
+    let session_id: str = match move sid_res { .Ok(s) => s, .Err(err) => { kill_slot(mut p, handle); record_failure_kind(mut p, err); fail err } }
+    match try { send_rpc_and_await(mut slot, p.config, ACP_METHOD_SESSION_PROMPT, .Some(encode_session_prompt_params(session_id, text)), p.config.read_timeout_ns)? } {
+        .Ok((result_raw, skipped)) => {
+            slot.request_count = slot.request_count + 1u64
+            p.notifications_skipped = p.notifications_skipped + skipped
+            checkin_worker(mut p, move slot, now_ns)
+            AcpPromptResult { session_id, worker_pid: handle.pid, pgid: handle.pgid, result_raw, reused, recycled_count: 0u64 }
+        },
+        .Err(err) => { kill_slot(mut p, handle); record_failure_kind(mut p, err); fail err },
+    }
+}
+
+/// Evicts and `SIGKILL(-pgid)`-terminates idle workers that are expired or dead at `now_ns`.
+pub fn AcpPool.evict_expired(mut p: AcpPool, now_ns: u64) -> u64 needs { AcpTransport } {
+    let kept: Vec<WorkerSlot> = Vec.new<WorkerSlot>()
+    let removed: u64 = 0u64
+    while !p.idle.is_empty() {
+        let slot: WorkerSlot = p.idle.pop() catch { _ => break }
+        let dead: bool = match try { AcpTransport.try_wait_exit(slot.handle)? } { .Ok(.None) => false, _ => true }
+        if is_slot_expired(p.config, slot, now_ns) || dead {
+            kill_slot(mut p, slot.handle)
+            if dead { p.crash_count = p.crash_count + 1u64 } else { p.recycled_expired = p.recycled_expired + 1u64 }
+            removed = removed + 1u64
+        } else { kept.push(move slot) }
+    }
+    p.idle = move kept; removed
+}
+
+/// Consumes the pool, sending `SIGKILL(-pgid)` to every idle worker, and returns final counters.
+pub fn AcpPool.shutdown(move p: AcpPool) -> AcpPoolStats needs { AcpTransport } {
+    p.closed = true
+    while !p.idle.is_empty() { let slot: WorkerSlot = p.idle.pop() catch { _ => break }; kill_slot(mut p, slot.handle) }
+    let stats: AcpPoolStats = p.stats()
+    let AcpPool { .. } = move p
+    stats
+}

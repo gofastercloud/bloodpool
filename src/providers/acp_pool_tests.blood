@@ -1,0 +1,390 @@
+/// Deterministic unit and integration tests for `bloodpool.providers.acp_pool`.
+/// Zero wall-clock sleeps, zero `pub` items, and direct top-level assertions in every test block.
+namespace bloodpool.providers
+
+enum FakeReply {
+    Line { text: str },
+    Eof,
+    Err { err: AcpError },
+}
+
+struct FakeWorkerScript {
+    own_group: bool = true,
+    pgid_override: Option<u32> = .None,
+    exit_after_calls: Option<u64> = .None,
+    exit_code: i32 = 137i32,
+    write_err: Option<AcpError> = .None,
+    replies: Vec<FakeReply>,
+}
+
+struct FakeWorkerState {
+    pid: u32, pgid: u32, own_group: bool, exit_after_calls: Option<u64>,
+    exit_code: i32, write_err: Option<AcpError>, replies: Vec<FakeReply>,
+    reply_idx: u64, writes: u64,
+}
+
+struct FakeTransportState {
+    next_pid: u32, scripts: Vec<FakeWorkerScript>, script_idx: u64,
+    workers: Vec<FakeWorkerState>, spawned_pids: Vec<u32>, killed_pgids: Vec<u32>,
+    written_frames: Vec<str>, mark_dead_pid: Option<u32>,
+}
+
+fn clone_reply(r: FakeReply) -> FakeReply {
+    match r {
+        .Line { text } => .Line { text: text.clone() },
+        .Eof => .Eof,
+        .Err { err } => .Err { err: err.clone() },
+    }
+}
+
+fn clone_replies(rs: Vec<FakeReply>) -> Vec<FakeReply> {
+    let out: Vec<FakeReply> = Vec.new<FakeReply>()
+    for r in rs { out.push(clone_reply(r)) }
+    out
+}
+
+fn new_fake_state(move scripts: Vec<FakeWorkerScript>) -> std.sync.Shared<std.sync.Mutex<FakeTransportState>> {
+    std.sync.Shared.new_mutex<FakeTransportState>(FakeTransportState {
+        next_pid: 1001u32, scripts, script_idx: 0u64, workers: Vec.new<FakeWorkerState>(),
+        spawned_pids: Vec.new<u32>(), killed_pgids: Vec.new<u32>(),
+        written_frames: Vec.new<str>(), mark_dead_pid: .None,
+    })
+}
+
+fn default_script(move replies: Vec<FakeReply>) -> FakeWorkerScript { FakeWorkerScript { replies } }
+fn init_ok_line(id: u64) -> FakeReply { .Line { text: "{\"jsonrpc\":\"2.0\",\"result\":{\"protocolVersion\":1},\"id\":${id}}" } }
+fn ok_line(id: u64, body: str) -> FakeReply { .Line { text: "{\"jsonrpc\":\"2.0\",\"result\":${body},\"id\":${id}}" } }
+fn notif_line(text: str) -> FakeReply { .Line { text: "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"text\":${std.json.encode<str>(text)}}}" } }
+
+fn find_worker_idx(ws: Vec<FakeWorkerState>, pid: u32) -> Option<u64> {
+    for i in 0u64..ws.len() { if ws[i].pid == pid { return .Some(i) } }
+    .None
+}
+
+fn release_fake_shared(move s: std.sync.Shared<std.sync.Mutex<FakeTransportState>>) {
+    std.sync.Shared.release_mutex<FakeTransportState>(move s)
+}
+
+layer FakeAcpTransport(move shared: std.sync.Shared<std.sync.Mutex<FakeTransportState>>): AcpTransport {
+    defer release_fake_shared(move shared)
+    fn spawn(_cfg: AcpConfig) -> AcpHandle fails { AcpError } {
+        shared.with_mutex { mut st =>
+            if st.script_idx >= st.scripts.len() { fail .SpawnFailed { message: "fake script exhausted" } }
+            let sc = st.scripts[st.script_idx]
+            st.script_idx = st.script_idx + 1u64
+            let pid: u32 = st.next_pid
+            st.next_pid = pid + 1u32
+            let pgid: u32 = sc.pgid_override ?? pid
+            let own_group: bool = sc.own_group
+            st.spawned_pids.push(pid)
+            st.workers.push(FakeWorkerState {
+                pid, pgid, own_group, exit_after_calls: sc.exit_after_calls, exit_code: sc.exit_code,
+                write_err: sc.write_err.clone(), replies: clone_replies(sc.replies), reply_idx: 0u64, writes: 0u64,
+            })
+            AcpHandle { slot_id: pid.to_u64(), pid, pgid, own_group }
+        }
+    }
+    fn try_wait_exit(handle: AcpHandle) -> Option<i32> fails { AcpError } {
+        shared.with_mutex { mut st =>
+            if st.mark_dead_pid == .Some(handle.pid) { return .Some(137i32) }
+            let .Some(idx) = find_worker_idx(st.workers, handle.pid) else { return .Some(-1i32) }
+            if st.workers[idx].exit_after_calls is .Some(limit) && st.workers[idx].writes >= limit { return .Some(st.workers[idx].exit_code) }
+            .None
+        }
+    }
+    fn write_frame(handle: AcpHandle, bytes: [u8]) fails { AcpError } {
+        shared.with_mutex { mut st =>
+            let .Some(idx) = find_worker_idx(st.workers, handle.pid) else { fail .WorkerCrashed { pid: handle.pid, reason: "missing fake worker" } }
+            if st.workers[idx].write_err is .Some(err) { fail err.clone() }
+            let text: str = std.text.from_utf8_slice(bytes) catch { _ => "" }
+            st.written_frames.push(text)
+            st.workers[idx].writes = st.workers[idx].writes + 1u64
+        }
+    }
+    fn read_frame(handle: AcpHandle, _timeout_ns: u64, max_bytes: u64) -> Option<str> fails { AcpError } {
+        shared.with_mutex { mut st =>
+            let .Some(idx) = find_worker_idx(st.workers, handle.pid) else { return .None }
+            let ri: u64 = st.workers[idx].reply_idx
+            if ri >= st.workers[idx].replies.len() { return .None }
+            st.workers[idx].reply_idx = ri + 1u64
+            match clone_reply(st.workers[idx].replies[ri]) {
+                .Eof => .None,
+                .Err { err } => fail err,
+                .Line { text } => {
+                    if text.len() > max_bytes { fail .FrameTooLarge { limit: max_bytes } }
+                    .Some(text)
+                },
+            }
+        }
+    }
+    fn kill_group(handle: AcpHandle) { shared.with_mutex { mut st => st.killed_pgids.push(handle.pgid) } }
+}
+
+fn base_cfg() -> AcpConfig {
+    AcpConfig {
+        command: "/usr/bin/env", args: Vec.new<str>(), max_workers: 2u64,
+        max_frame_bytes: 4_096u64, read_timeout_ns: 1_000_000u64, init_timeout_ns: 1_000_000u64,
+        idle_ttl_ns: 1_000u64, max_lifetime_ns: 5_000u64, max_requests_per_worker: 0u64,
+        max_crash_recycles: 2u64, max_skipped_notifications: 4u64,
+    }
+}
+
+fn killed_list(shared: std.sync.Shared<std.sync.Mutex<FakeTransportState>>) -> Vec<u32> {
+    shared.with_mutex { st => st.killed_pgids.clone() }
+}
+fn frames_list(shared: std.sync.Shared<std.sync.Mutex<FakeTransportState>>) -> Vec<str> {
+    shared.with_mutex { st => st.written_frames.clone() }
+}
+
+test "acp_spawn_options enforces own_group isolation and disables detach" {
+    let opts = acp_spawn_options()
+    assert(opts.own_group)
+    assert(opts.reset_sigpipe)
+    assert(!opts.detached)
+    assert(opts.stdin == .Pipe && opts.stdout == .Capture && opts.stderr == .Capture)
+}
+
+test "config validation rejects empty command, control bytes, bad env, and zero limits" {
+    AcpConfig.validate(base_cfg())?
+    assert(try { AcpConfig.validate(AcpConfig { command: "  ", args: Vec.new<str>() })?; false } catch { AcpError.InvalidConfig { .. } => true, _ => false })
+    assert(try { AcpConfig.validate(AcpConfig { command: "bad\ncmd", args: Vec.new<str>() })?; false } catch { AcpError.InvalidConfig { .. } => true, _ => false })
+    assert(try { AcpConfig.validate(AcpConfig { command: "ok", args: ["a\rb"] })?; false } catch { AcpError.InvalidConfig { .. } => true, _ => false })
+    assert(try { AcpConfig.validate(AcpConfig { command: "ok", args: Vec.new<str>(), cwd: "x\ny" })?; false } catch { AcpError.InvalidConfig { .. } => true, _ => false })
+    assert(try { AcpConfig.validate(AcpConfig { command: "ok", args: Vec.new<str>(), env: .Some(["NOEQUALS"]) })?; false } catch { AcpError.InvalidConfig { .. } => true, _ => false })
+    assert(try { AcpConfig.validate(AcpConfig { command: "ok", args: Vec.new<str>(), env: .Some(["=val"]) })?; false } catch { AcpError.InvalidConfig { .. } => true, _ => false })
+    assert(try { AcpConfig.validate(AcpConfig { command: "ok", args: Vec.new<str>(), max_workers: 0u64 })?; false } catch { AcpError.InvalidConfig { .. } => true, _ => false })
+    assert(try { AcpConfig.validate(AcpConfig { command: "ok", args: Vec.new<str>(), max_frame_bytes: 16u64 })?; false } catch { AcpError.InvalidConfig { .. } => true, _ => false })
+    assert(try { AcpConfig.validate(AcpConfig { command: "ok", args: Vec.new<str>(), read_timeout_ns: 0u64 })?; false } catch { AcpError.InvalidConfig { .. } => true, _ => false })
+    assert(try { AcpConfig.validate(AcpConfig { command: "ok", args: Vec.new<str>(), max_skipped_notifications: 0u64 })?; false } catch { AcpError.InvalidConfig { .. } => true, _ => false })
+    let http_prof = bloodpool.model.ProviderProfile {
+        name: "http", kind: .Ollama, endpoint: "http://127.0.0.1:11434", command: "",
+        args: Vec.new<str>(), model: "", cred_env: .None, headers: Map.new<str, str>(),
+        residency: .LocalOnly, zero_retention: true, no_training: true, priority: 0u64,
+        fallbacks: Vec.new<str>(), enabled: true,
+        rate_limit: bloodpool.model.RateLimitConfig {}, timeouts: bloodpool.model.TimeoutConfig {},
+    }
+    assert(try { let _ = AcpConfig.from_profile(http_prof)?; false } catch { AcpError.InvalidConfig { .. } => true, _ => false })
+    let acp_prof = bloodpool.model.ProviderProfile {
+        name: "acp", kind: .AcpStdio, endpoint: "", command: "/bin/echo",
+        args: ["--stdio"], model: "agent", cred_env: .None, headers: Map.new<str, str>(),
+        residency: .LocalOnly, zero_retention: true, no_training: true, priority: 0u64,
+        fallbacks: Vec.new<str>(), enabled: true,
+        rate_limit: bloodpool.model.RateLimitConfig { rpm: 10u64, tpm: 1000u64, max_concurrency: 3u64 },
+        timeouts: bloodpool.model.TimeoutConfig { connect_ms: 200u64, first_token_ms: 1000u64, request_ms: 5000u64 },
+    }
+    let derived = AcpConfig.from_profile(acp_prof)?
+    assert(derived.max_workers == 3u64 && derived.init_timeout_ns == 200_000_000u64 && derived.read_timeout_ns == 5_000_000_000u64)
+}
+
+test "ACP v1 encoders emit valid JSON payloads with escaped strings" {
+    let init_j: str = encode_init_params()
+    assert(std.json.Cursor.new(init_j).field("protocolVersion")?.as_u64()? == 1u64)
+    assert(std.json.Cursor.new(init_j).field("clientInfo")?.field("name")?.as_str()? == "bloodpool")
+    let new_j: str = encode_session_new_params("/tmp/a\"b")
+    assert(std.json.Cursor.new(new_j).field("cwd")?.as_str()? == "/tmp/a\"b")
+    let prompt_j: str = encode_session_prompt_params("s-1", "hi\nthere")
+    assert(std.json.Cursor.new(prompt_j).field("sessionId")?.as_str()? == "s-1")
+    assert(prompt_j.contains("\"type\":\"text\"") && prompt_j.contains("hi\\nthere"))
+    let cancel_j: str = encode_session_cancel_params("s-1")
+    assert(std.json.Cursor.new(cancel_j).field("sessionId")?.as_str()? == "s-1")
+}
+
+test "keep-alive reuse keeps single warm worker and skips notifications" {
+    let scripts: Vec<FakeWorkerScript> = [default_script([
+        init_ok_line(1u64), notif_line("thinking"),
+        ok_line(2u64, "{\"reply\":\"first\"}"), ok_line(3u64, "{\"reply\":\"second\"}"),
+    ])]
+    let pool = AcpPool.new(base_cfg())?
+    let st = new_fake_state(move scripts)
+    let (res1, res2, final_stats) = provide { FakeAcpTransport(st.share()) } {
+        let r1: Result<AcpCallResult, AcpError> = try { pool.call_raw("ping", .Some("{\"n\":1}"), 100u64)? }
+        let r2: Result<AcpCallResult, AcpError> = try { pool.call_raw("ping", .Some("{\"n\":2}"), 200u64)? }
+        (r1, r2, pool.shutdown())
+    }
+    let killed = killed_list(st)
+    let written = frames_list(st)
+    std.sync.Shared.release_mutex<FakeTransportState>(move st)
+    let v1 = res1?
+    let v2 = res2?
+    assert(!v1.reused && v1.worker_pid == 1001u32 && v1.pgid == 1001u32 && v1.notifications_skipped == 1u64)
+    assert(v1.result_raw == "{\"reply\":\"first\"}" && v2.result_raw == "{\"reply\":\"second\"}")
+    assert(v2.reused && v2.worker_pid == 1001u32 && v2.recycled_count == 0u64)
+    assert(final_stats.spawned == 1u64 && final_stats.warm_hits == 1u64 && final_stats.cold_misses == 1u64)
+    assert(final_stats.notifications_skipped == 1u64 && final_stats.killed_groups == 1u64 && final_stats.closed)
+    assert(killed.len() == 1u64 && killed[0] == 1001u32)
+    assert(written.len() == 3u64 && written[0].contains("\"method\":\"initialize\""))
+}
+
+test "prompt caches sessionId per cwd and reopens on cwd change" {
+    let scripts: Vec<FakeWorkerScript> = [default_script([
+        init_ok_line(1u64), ok_line(2u64, "{\"sessionId\":\"sess-a\"}"),
+        ok_line(3u64, "{\"stopReason\":\"end_turn\"}"), ok_line(4u64, "{\"stopReason\":\"end_turn\"}"),
+        ok_line(5u64, "{\"sessionId\":\"sess-b\"}"), ok_line(6u64, "{\"stopReason\":\"end_turn\"}"),
+    ])]
+    let pool = AcpPool.new(base_cfg())?
+    let st = new_fake_state(move scripts)
+    let (r1, r2, r3, final_stats) = provide { FakeAcpTransport(st.share()) } {
+        let a: Result<AcpPromptResult, AcpError> = try { pool.prompt("/repo/one", "hello", 10u64)? }
+        let b: Result<AcpPromptResult, AcpError> = try { pool.prompt("/repo/one", "follow up", 20u64)? }
+        let c: Result<AcpPromptResult, AcpError> = try { pool.prompt("/repo/two", "isolated", 30u64)? }
+        (a, b, c, pool.shutdown())
+    }
+    std.sync.Shared.release_mutex<FakeTransportState>(move st)
+    let p1 = r1?; let p2 = r2?; let p3 = r3?
+    assert(!p1.reused && p1.session_id == "sess-a")
+    assert(p2.reused && p2.session_id == "sess-a" && p2.worker_pid == p1.worker_pid)
+    assert(p3.reused && p3.session_id == "sess-b" && p3.worker_pid == p1.worker_pid)
+    assert(final_stats.spawned == 1u64 && final_stats.warm_hits == 2u64 && final_stats.killed_groups == 1u64)
+}
+
+test "dead idle worker is killed and recycled before reuse" {
+    let scripts: Vec<FakeWorkerScript> = [
+        default_script([init_ok_line(1u64), ok_line(2u64, "{\"ok\":1}")]),
+        default_script([init_ok_line(1u64), ok_line(2u64, "{\"ok\":2}")]),
+    ]
+    let pool = AcpPool.new(base_cfg())?
+    let st = new_fake_state(move scripts)
+    let (r1, r2, final_stats) = provide { FakeAcpTransport(st.share()) } {
+        let a: Result<AcpCallResult, AcpError> = try { pool.call_raw("ping", .None, 10u64)? }
+        st.with_mutex { mut s => s.mark_dead_pid = .Some(1001u32) }
+        let b: Result<AcpCallResult, AcpError> = try { pool.call_raw("ping", .None, 20u64)? }
+        (a, b, pool.shutdown())
+    }
+    let killed = killed_list(st)
+    std.sync.Shared.release_mutex<FakeTransportState>(move st)
+    let v1 = r1?; let v2 = r2?
+    assert(v1.worker_pid == 1001u32 && !v2.reused && v2.worker_pid == 1002u32)
+    assert(final_stats.spawned == 2u64 && final_stats.crash_count == 1u64 && final_stats.recycled_after_crash == 1u64)
+    assert(killed.len() == 2u64 && killed[0] == 1001u32 && killed[1] == 1002u32)
+}
+
+test "in-flight crash recycles worker and fails closed at max_crash_recycles" {
+    let scripts_ok: Vec<FakeWorkerScript> = [
+        default_script([init_ok_line(1u64), .Eof]),
+        default_script([init_ok_line(1u64), ok_line(2u64, "{\"recovered\":true}")]),
+    ]
+    let pool1 = AcpPool.new(base_cfg())?
+    let st1 = new_fake_state(move scripts_ok)
+    let (res1, s1) = provide { FakeAcpTransport(st1.share()) } {
+        let r: Result<AcpCallResult, AcpError> = try { pool1.call_raw("ping", .None, 10u64)? }
+        (r, pool1.shutdown())
+    }
+    let k1 = killed_list(st1)
+    std.sync.Shared.release_mutex<FakeTransportState>(move st1)
+    let v1 = res1?
+    assert(v1.worker_pid == 1002u32 && v1.recycled_count == 1u64 && v1.result_raw == "{\"recovered\":true}")
+    assert(s1.crash_count == 1u64 && s1.recycled_after_crash == 1u64 && k1.len() == 2u64)
+
+    let scripts_fail: Vec<FakeWorkerScript> = [
+        default_script([init_ok_line(1u64), .Eof]),
+        default_script([init_ok_line(1u64), .Eof]),
+    ]
+    let cfg = AcpConfig {
+        command: "/bin/true", args: Vec.new<str>(), max_crash_recycles: 1u64,
+        read_timeout_ns: 1_000u64, init_timeout_ns: 1_000u64,
+    }
+    let pool2 = AcpPool.new(move cfg)?
+    let st2 = new_fake_state(move scripts_fail)
+    let (limit_hit, s2) = provide { FakeAcpTransport(st2.share()) } {
+        let hit: bool = try { let _ = pool2.call_raw("ping", .None, 10u64)?; false } catch {
+            AcpError.RecycleLimitReached { attempts } => attempts == 2u64,
+            _ => false,
+        }
+        (hit, pool2.shutdown())
+    }
+    let k2 = killed_list(st2)
+    std.sync.Shared.release_mutex<FakeTransportState>(move st2)
+    assert(limit_hit && s2.crash_count == 2u64 && s2.killed_groups == 2u64 && k2.len() == 2u64)
+}
+
+test "init failures, protocol mismatch, and missing own_group fail closed" {
+    let scripts: Vec<FakeWorkerScript> = [
+        FakeWorkerScript { own_group: false, replies: Vec.new<FakeReply>() },
+        default_script([.Line { text: "{\"jsonrpc\":\"2.0\",\"result\":{\"protocolVersion\":2},\"id\":1}" }]),
+        default_script([.Line { text: "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,\"message\":\"bad\"},\"id\":1}" }]),
+    ]
+    let pool = AcpPool.new(base_cfg())?
+    let st = new_fake_state(move scripts)
+    let (e1, e2, e3, stats) = provide { FakeAcpTransport(st.share()) } {
+        let r1: bool = try { let _ = pool.call_raw("ping", .None, 1u64)?; false } catch { AcpError.SpawnFailed { .. } => true, _ => false }
+        let r2: bool = try { let _ = pool.call_raw("ping", .None, 2u64)?; false } catch { AcpError.ProtocolMismatch { expected: 1u64, received: 2u64 } => true, _ => false }
+        let r3: bool = try { let _ = pool.call_raw("ping", .None, 3u64)?; false } catch { AcpError.HandshakeFailed { .. } => true, _ => false }
+        (r1, r2, r3, pool.shutdown())
+    }
+    let killed = killed_list(st)
+    std.sync.Shared.release_mutex<FakeTransportState>(move st)
+    assert(e1 && e2 && e3 && killed.len() == 3u64)
+    assert(stats.init_failures == 3u64 && stats.killed_groups == 3u64 && stats.idle_workers == 0u64)
+}
+
+test "oversized frame, notification flood, and mismatched id kill worker" {
+    let big: str = "012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
+    let scripts: Vec<FakeWorkerScript> = [
+        default_script([init_ok_line(1u64), .Line { text: big }]),
+        default_script([init_ok_line(1u64), notif_line("1"), notif_line("2"), notif_line("3"), ok_line(2u64, "{}")]),
+        default_script([init_ok_line(1u64), ok_line(99u64, "{}")]),
+    ]
+    let cfg = AcpConfig {
+        command: "/bin/true", args: Vec.new<str>(), max_frame_bytes: 96u64,
+        read_timeout_ns: 1_000u64, init_timeout_ns: 1_000u64, max_skipped_notifications: 2u64,
+    }
+    let pool = AcpPool.new(move cfg)?
+    let st = new_fake_state(move scripts)
+    let (f_big, f_flood, f_id, stats) = provide { FakeAcpTransport(st.share()) } {
+        let r1: bool = try { let _ = pool.call_raw("ping", .None, 1u64)?; false } catch { AcpError.FrameTooLarge { .. } => true, _ => false }
+        let r2: bool = try { let _ = pool.call_raw("ping", .None, 2u64)?; false } catch { AcpError.TooManyNotifications { limit: 2u64 } => true, _ => false }
+        let r3: bool = try { let _ = pool.call_raw("ping", .None, 3u64)?; false } catch { AcpError.JsonRpc { .. } => true, _ => false }
+        (r1, r2, r3, pool.shutdown())
+    }
+    let killed = killed_list(st)
+    std.sync.Shared.release_mutex<FakeTransportState>(move st)
+    assert(f_big && f_flood && f_id && stats.killed_groups == 3u64 && killed.len() == 3u64)
+}
+
+test "deterministic TTL and max_requests expiry recycle idle workers" {
+    let scripts: Vec<FakeWorkerScript> = [
+        default_script([init_ok_line(1u64), ok_line(2u64, "{\"v\":1}")]),
+        default_script([init_ok_line(1u64), ok_line(2u64, "{\"v\":2}"), ok_line(3u64, "{\"v\":3}")]),
+        default_script([init_ok_line(1u64), ok_line(2u64, "{\"v\":4}")]),
+    ]
+    let cfg = AcpConfig {
+        command: "/bin/true", args: Vec.new<str>(), max_workers: 2u64,
+        idle_ttl_ns: 500u64, max_lifetime_ns: 2_000u64, max_requests_per_worker: 2u64,
+        read_timeout_ns: 1_000u64, init_timeout_ns: 1_000u64,
+    }
+    let pool = AcpPool.new(move cfg)?
+    let st = new_fake_state(move scripts)
+    let (evicted, r2_res, r3_res, r4_res, stats) = provide { FakeAcpTransport(st.share()) } {
+        let _ = try { pool.call_raw("ping", .None, 100u64)? }
+        let ev: u64 = pool.evict_expired(600u64)
+        let r2: Result<AcpCallResult, AcpError> = try { pool.call_raw("ping", .None, 700u64)? }
+        let r3: Result<AcpCallResult, AcpError> = try { pool.call_raw("ping", .None, 750u64)? }
+        let r4: Result<AcpCallResult, AcpError> = try { pool.call_raw("ping", .None, 760u64)? }
+        (ev, r2, r3, r4, pool.shutdown())
+    }
+    std.sync.Shared.release_mutex<FakeTransportState>(move st)
+    let v2 = r2_res?; let v3 = r3_res?; let v4 = r4_res?
+    assert(!v2.reused && v2.worker_pid == 1002u32 && v3.reused && v3.worker_pid == 1002u32 && !v4.reused && v4.worker_pid == 1003u32)
+    assert(evicted == 1u64 && stats.recycled_expired == 2u64 && stats.killed_groups == 3u64)
+}
+
+test "LiveAcpTransport spawns own_group OS worker, reuses warm, and tears down group" {
+    let sh_script: str = "IFS= read -r _ && printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"result\":{\"protocolVersion\":1},\"id\":1}' && IFS= read -r _ && printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"result\":{\"ok\":1},\"id\":2}' && IFS= read -r _ && printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"result\":{\"ok\":2},\"id\":3}'"
+    let cfg = AcpConfig {
+        command: "/bin/sh", args: ["-c", sh_script], max_workers: 1u64,
+        read_timeout_ns: 5_000_000_000u64, init_timeout_ns: 5_000_000_000u64,
+        idle_ttl_ns: 60_000_000_000u64, max_lifetime_ns: 60_000_000_000u64,
+    }
+    let (r1_res, r2_res, stats) = provide { std.sys.Host } {
+        provide { LiveAcpTransport } {
+            let pool = AcpPool.new(move cfg)?
+            let r1: Result<AcpCallResult, AcpError> = try { pool.call_raw("ping", .None, 1u64)? }
+            let r2: Result<AcpCallResult, AcpError> = try { pool.call_raw("ping", .None, 2u64)? }
+            (r1, r2, pool.shutdown())
+        }
+    }
+    let r1 = r1_res?; let r2 = r2_res?
+    assert(!r1.reused && r1.worker_pid > 0u32 && r1.pgid == r1.worker_pid && r1.result_raw == "{\"ok\":1}")
+    assert(r2.reused && r2.worker_pid == r1.worker_pid && r2.result_raw == "{\"ok\":2}")
+    assert(stats.spawned == 1u64 && stats.warm_hits == 1u64 && stats.killed_groups == 1u64 && stats.closed)
+}
