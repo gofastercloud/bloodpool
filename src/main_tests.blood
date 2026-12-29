@@ -8,6 +8,10 @@ struct FakeAcpSt {
     init_done: bool,
 }
 
+fn empty_cred_cache() -> CredCache {
+    CredCache { entries: Vec.new<CredEntry>(), missing: Map.new<str, str>() }
+}
+
 fn drop_acp(move s: std.sync.Shared<std.sync.Mutex<FakeAcpSt>>) {
     std.sync.Shared.release_mutex<FakeAcpSt>(move s)
 }
@@ -168,7 +172,8 @@ test "socket and config path resolution follows documented precedence" {
 
 test "CTO regression: provider_response_id dedup persists across requests in PoolRuntime" {
     let cfg = sample_http_cfg("api.example.test", "https://api.example.test")
-    let rt = build_runtime(cfg)?
+    let rt = build_runtime(cfg, empty_cred_cache())?
+    defer wipe_runtime(move rt)
     let acp_sh = std.sync.Shared.new_mutex<FakeAcpSt>(FakeAcpSt { calls: 0u64, killed: 0u64, init_done: false })
     defer drop_acp(move acp_sh)
     let stub1 = http.ClientStubConfig.empty()
@@ -178,15 +183,15 @@ test "CTO regression: provider_response_id dedup persists across requests in Poo
     let stub3 = http.ClientStubConfig.empty()
         .with_route(json_route("/v1/chat/completions", 200u16, openai_body("resp-new-02", "third")))
 
-    let dup1: bool = provide { std.sys.SystemEnv, FakeAcpTransport(move acp_sh.share()), http.Client.Stub(stub1) } {
+    let dup1: bool = provide { FakeAcpTransport(move acp_sh.share()), http.Client.Stub(stub1) } {
         let (_, d) = dispatch_chat_with_runtime(mut rt, sample_req("r1", "m-prim", "one"), .Some("prim"), 1_000u64)?
         d
     }
-    let dup2: bool = provide { std.sys.SystemEnv, FakeAcpTransport(move acp_sh.share()), http.Client.Stub(stub2) } {
+    let dup2: bool = provide { FakeAcpTransport(move acp_sh.share()), http.Client.Stub(stub2) } {
         let (_, d) = dispatch_chat_with_runtime(mut rt, sample_req("r2", "m-prim", "two"), .Some("prim"), 2_000u64)?
         d
     }
-    let dup3: bool = provide { std.sys.SystemEnv, FakeAcpTransport(move acp_sh.share()), http.Client.Stub(stub3) } {
+    let dup3: bool = provide { FakeAcpTransport(move acp_sh.share()), http.Client.Stub(stub3) } {
         let (_, d) = dispatch_chat_with_runtime(mut rt, sample_req("r3", "m-prim", "three"), .Some("prim"), 3_000u64)?
         d
     }
@@ -205,7 +210,8 @@ test "CTO regression: provider_response_id dedup persists across requests in Poo
 
 test "runtime failover routes to fallback after primary 429 trips breaker" {
     let cfg = sample_http_cfg("api.example.test", "https://api.example.test")
-    let rt = build_runtime(cfg)?
+    let rt = build_runtime(cfg, empty_cred_cache())?
+    defer wipe_runtime(move rt)
     let acp_sh = std.sync.Shared.new_mutex<FakeAcpSt>(FakeAcpSt { calls: 0u64, killed: 0u64, init_done: false })
     defer drop_acp(move acp_sh)
     let fail_stub = http.ClientStubConfig.empty()
@@ -214,7 +220,7 @@ test "runtime failover routes to fallback after primary 429 trips breaker" {
         .with_route(json_route("/v1/chat/completions", 200u16, openai_body("resp-fb-1", "from fallback")))
 
     for attempt in 0u64..3u64 {
-        let failed_prim: bool = provide { std.sys.SystemEnv, FakeAcpTransport(move acp_sh.share()), http.Client.Stub(fail_stub.clone()) } {
+        let failed_prim: bool = provide { FakeAcpTransport(move acp_sh.share()), http.Client.Stub(fail_stub.clone()) } {
             try {
                 let _ = dispatch_chat_with_runtime(mut rt, sample_req("rf-${attempt}", "m-prim", "hit"), .Some("prim"), 1_000u64 + attempt)?
                 false
@@ -225,7 +231,7 @@ test "runtime failover routes to fallback after primary 429 trips breaker" {
         assert(failed_prim)
     }
 
-    let (exec, _) = provide { std.sys.SystemEnv, FakeAcpTransport(move acp_sh.share()), http.Client.Stub(ok_stub) } {
+    let (exec, _) = provide { FakeAcpTransport(move acp_sh.share()), http.Client.Stub(ok_stub) } {
         dispatch_chat_with_runtime(mut rt, sample_req("rf-ok", "m-prim", "retry"), .Some("prim"), 2_000u64)?
     }
 
@@ -236,7 +242,8 @@ test "runtime failover routes to fallback after primary 429 trips breaker" {
 
 test "runtime status, health, and drain preserve underlying probe health" {
     let cfg = sample_http_cfg("api.example.test", "https://api.example.test")
-    let rt = build_runtime(cfg)?
+    let rt = build_runtime(cfg, empty_cred_cache())?
+    defer wipe_runtime(move rt)
     let (ok0, h0) = runtime_health_json(rt)
     assert(ok0 && h0.contains("\"status\":\"ok\""))
 
@@ -280,7 +287,8 @@ test "runtime dispatches acp_stdio provider and shuts down isolated group" {
         max_pool_sessions: 4u64,
         providers: [acp_prof],
     }
-    let rt = build_runtime(cfg)?
+    let rt = build_runtime(cfg, empty_cred_cache())?
+    defer wipe_runtime(move rt)
     let acp_sh = std.sync.Shared.new_mutex<FakeAcpSt>(FakeAcpSt { calls: 0u64, killed: 0u64, init_done: false })
     defer drop_acp(move acp_sh)
     let req = model.ChatRequest {
@@ -290,7 +298,7 @@ test "runtime dispatches acp_stdio provider and shuts down isolated group" {
         tools: Vec.new<model.ToolDefinition>(),
         policy: model.ZdrPolicy.local_only(),
     }
-    let (exec, _) = provide { std.sys.SystemEnv, FakeAcpTransport(move acp_sh.share()), http.Client.Stub(http.ClientStubConfig.empty()) } {
+    let (exec, _) = provide { FakeAcpTransport(move acp_sh.share()), http.Client.Stub(http.ClientStubConfig.empty()) } {
         dispatch_chat_with_runtime(mut rt, req, .Some("acp-worker"), 5_000u64)?
     }
     let killed = acp_sh.with_mutex { st => st.killed }
@@ -340,4 +348,85 @@ test "Blood 0.0.26 ClientError.status and map_adapter_err treat status 0 as None
     assert(h429 == 429u16 && o429 == .Some(429u16))
     let (hr0, or0, _, _) = map_adapter_err(providers.AdapterError.RedirectForbidden { status: 0u16, url: "https://api.example.test" })
     assert(hr0 == 502u16 && or0.is_none())
+}
+
+test "preload_credentials resolves env outside runtime layers and fails closed per provider" {
+    let base = sample_http_cfg("api.example.test", "https://api.example.test")
+    let p_ok = model.ProviderProfile { cred_env: .Some("BP_MAIN_CRED_OK"), ..base.providers[0].clone() }
+    let p_miss = model.ProviderProfile { cred_env: .Some("BP_MAIN_CRED_MISS"), ..base.providers[1].clone() }
+    let p_none = model.ProviderProfile { name: "anon", cred_env: .None, ..base.providers[0].clone() }
+    let cfg = model.GatewayConfig { providers: [p_ok.clone(), p_miss.clone(), p_none.clone()], ..base }
+    let prefix = "bp"
+    let synthetic = "${prefix}-probe-9182"
+
+    let creds = provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("BP_MAIN_CRED_OK", synthetic)
+        preload_credentials(cfg)
+    }
+    defer wipe_cred_cache(move creds)
+
+    let opt_none = lookup_cached_cred(creds, p_none)?
+    assert(opt_none.is_none())
+    if move opt_none is .Some(c) { model.SecretCredential.wipe(move c) }
+
+    let opt_ok = lookup_cached_cred(creds, p_ok)?
+    match move opt_ok {
+        .Some(c) => {
+            assert(model.SecretCredential.with_bytes<u64>(c, { bs => bs.len() }) == synthetic.len())
+            assert(!std.text.show(c).contains(synthetic))
+            model.SecretCredential.wipe(move c)
+        },
+        .None => assert(false),
+    }
+
+    let miss_failed = try {
+        let opt_m = lookup_cached_cred(creds, p_miss)?
+        if move opt_m is .Some(c) { model.SecretCredential.wipe(move c) }
+        false
+    } catch {
+        providers.AdapterError.InvalidConfig { message } => message.contains("BP_MAIN_CRED_MISS"),
+        _ => false,
+    }
+    assert(miss_failed)
+
+    let empty_creds = empty_cred_cache()
+    defer wipe_cred_cache(move empty_creds)
+    let uncached_failed = try {
+        let opt_u = lookup_cached_cred(empty_creds, p_ok)?
+        if move opt_u is .Some(c) { model.SecretCredential.wipe(move c) }
+        false
+    } catch {
+        providers.AdapterError.InvalidConfig { message } => message.contains("prim"),
+        _ => false,
+    }
+    assert(uncached_failed)
+}
+
+test "RuntimeGatewayBackend serves health, status, and chat without requiring std.sys.Env" {
+    let base = sample_http_cfg("api.example.test", "https://api.example.test")
+    let p_ok = model.ProviderProfile { cred_env: .Some("BP_GW_CRED_OK"), ..base.providers[0].clone() }
+    let cfg = model.GatewayConfig { providers: [p_ok], ..base }
+    let prefix = "bp"
+    let synthetic = "${prefix}-gw-7741"
+    let creds = provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("BP_GW_CRED_OK", synthetic)
+        preload_credentials(cfg)
+    }
+    let rt = build_runtime(cfg, move creds)?
+    let rt_sh = std.sync.Shared.new_mutex<PoolRuntime>(rt)
+    let acp_sh = std.sync.Shared.new_mutex<FakeAcpSt>(FakeAcpSt { calls: 0u64, killed: 0u64, init_done: false })
+    defer drop_acp(move acp_sh)
+    let stub = http.ClientStubConfig.empty()
+        .with_route(json_route("/v1/chat/completions", 200u16, openai_body("resp-gw-01", "gw-ok")))
+    let (healthy, health_body, status_body, exec) = provide {
+        std.sys.Clock.Live, FakeAcpTransport(move acp_sh.share()), http.Client.Stub(stub), RuntimeGatewayBackend(move rt_sh),
+    } {
+        let (h_ok, h_body) = server.GatewayBackend.health_json()
+        let s_body = server.GatewayBackend.status_json()
+        let out = server.GatewayBackend.chat(sample_req("rgw-1", "m-prim", "hello"))?
+        (h_ok, h_body, s_body, out)
+    }
+    assert(healthy && health_body.contains("\"status\":\"ok\""))
+    assert(status_body.contains("\"providers\":["))
+    assert(exec.response.content == "gw-ok")
 }

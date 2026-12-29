@@ -105,12 +105,7 @@ pub fn parse_cli_args(args: Vec<str>) -> CliOptions fails { CliError } {
 }
 
 fn first_non_empty(cands: Vec<Option<str>>) -> Option<str> {
-    for c in cands {
-        if c is .Some(s) {
-            let t = s.trim()
-            if !t.is_empty() { return .Some(t.clone()) }
-        }
-    }
+    for c in cands { if c is .Some(s) { let t = s.trim(); if !t.is_empty() { return .Some(t.clone()) } } }
     .None
 }
 fn join_path(dir: str, leaf: str) -> str { if dir.ends_with("/") { "${dir}${leaf}" } else { "${dir}/${leaf}" } }
@@ -145,18 +140,61 @@ fn current_uid() -> u32 needs { std.sys.Unix, std.sys.Net } fails { CliError } {
 fn write_line(s: str) needs { std.sys.Stdio } { let _ = std.sys.Stdio.write_out("${s}\n") catch { _ => {} } }
 fn write_err(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
 
-/// In-process runtime state uniting config, failover router, session pool, and response-ID dedup.
-struct PoolRuntime {
-    cfg: model.GatewayConfig, router: routing.FailoverRouter, pool: pool.SessionPool,
-    dedup: providers.ResponseIdDedup, requests_total: u64 = 0u64, failures_total: u64 = 0u64, duplicate_ids: u64 = 0u64,
+/// Linear cache of preloaded provider credentials so runtime layers never need non-shareable `std.sys.Env`.
+linear struct CredEntry { provider: str, cred: model.SecretCredential }
+linear struct CredCache { entries: Vec<CredEntry>, missing: Map<str, str> }
+fn wipe_cred_cache(move c: CredCache) {
+    let CredCache { entries, missing: _ } = move c
+    for e in move entries { let CredEntry { provider: _, cred } = move e; model.SecretCredential.wipe(move cred) }
+}
+fn clone_cred(c: model.SecretCredential, label: str) -> model.SecretCredential {
+    model.SecretCredential.with_bytes(c, { raw => let buf: Vec<u8> = Vec.new<u8>(); buf.push_bytes(raw); model.SecretCredential.from_mut(label, mut buf) })
 }
 
-fn build_runtime(cfg: model.GatewayConfig) -> PoolRuntime fails { CliError } {
+/// Resolves configured provider credentials outside `http.Client.Live` runtime layers; failures are recorded per provider.
+fn preload_credentials(cfg: model.GatewayConfig) -> CredCache needs { std.sys.Env } {
+    let entries: Vec<CredEntry> = Vec.new<CredEntry>(); let missing: Map<str, str> = Map.new<str, str>()
+    for p in cfg.providers {
+        if p.cred_env.is_none() { continue }
+        match try { model.resolve_credential(p)? } {
+            .Ok(.Some(cred)) => entries.push(CredEntry { provider: p.name.clone(), cred }),
+            .Ok(.None) => (),
+            .Err(e) => { missing.insert(p.name.clone(), std.text.show(e)) },
+        }
+    }
+    CredCache { entries, missing }
+}
+
+fn lookup_cached_cred(creds: CredCache, prof: model.ProviderProfile) -> Option<model.SecretCredential> fails { providers.AdapterError } {
+    if prof.cred_env.is_none() { return .None }
+    for i in 0u64..creds.entries.len() { if creds.entries[i].provider == prof.name { return .Some(clone_cred(creds.entries[i].cred, prof.name)) } }
+    if creds.missing.get_view(prof.name) is .Some(msg) { fail providers.AdapterError.InvalidConfig { message: msg.to_owned() } }
+    fail providers.AdapterError.InvalidConfig { message: "missing preloaded credential for provider '${prof.name}'" }
+}
+
+/// In-process runtime state uniting config, router, session pool, response-ID dedup, and preloaded credentials.
+linear struct PoolRuntime {
+    cfg: model.GatewayConfig, router: routing.FailoverRouter, pool: pool.SessionPool,
+    dedup: providers.ResponseIdDedup, creds: CredCache,
+    requests_total: u64 = 0u64, failures_total: u64 = 0u64, duplicate_ids: u64 = 0u64,
+}
+
+fn wipe_runtime(move rt: PoolRuntime) {
+    let PoolRuntime { cfg: _, router: _, pool: _, dedup: _, creds, requests_total: _, failures_total: _, duplicate_ids: _ } = move rt
+    wipe_cred_cache(move creds)
+}
+
+fn build_router_and_pool(cfg: model.GatewayConfig) -> (routing.FailoverRouter, pool.SessionPool) fails { CliError } {
     let router = routing.FailoverRouter.new(cfg, routing.BreakerConfig.default()) catch { e => fail CliError { message: "router init failed: ${std.text.show(e)}" } }
     let max_sess: u64 = if cfg.max_pool_sessions == 0u64 { 16u64 } else { cfg.max_pool_sessions }
     let sess_pool = pool.SessionPool.new(pool.SessionPoolConfig { max_total_sessions: max_sess, max_sessions_per_provider: max_sess }) catch { e => fail CliError { message: "pool init failed: ${std.text.show(e)}" } }
     sess_pool.register_from_config(cfg) catch { e => fail CliError { message: "pool registration failed: ${std.text.show(e)}" } }
-    PoolRuntime { cfg: cfg.clone(), router, pool: sess_pool, dedup: providers.ResponseIdDedup.new(DEFAULT_DEDUP_CAPACITY) }
+    (router, sess_pool)
+}
+
+fn build_runtime(cfg: model.GatewayConfig, move creds: CredCache) -> PoolRuntime fails { CliError } {
+    let (router, sess_pool) = build_router_and_pool(cfg) catch { e => { wipe_cred_cache(move creds); fail e } }
+    PoolRuntime { cfg: cfg.clone(), router, pool: sess_pool, dedup: providers.ResponseIdDedup.new(DEFAULT_DEDUP_CAPACITY), creds }
 }
 
 fn find_profile(cfg: model.GatewayConfig, name: str) -> Option<model.ProviderProfile> { for p in cfg.providers { if p.name == name { return .Some(p.clone()) } }; .None }
@@ -176,11 +214,7 @@ fn non_zero_status(status: u16) -> Option<u16> { if status == 0u16 { .None } els
 
 fn map_adapter_err(err: providers.AdapterError) -> (u16, Option<u16>, str, str) {
     match err {
-        .HttpStatus { status, message, .. } => {
-            let opt_st = non_zero_status(status)
-            let http_st: u16 = opt_st ?? 502u16
-            (http_st, opt_st, "upstream_http_error", message.clone())
-        },
+        .HttpStatus { status, message, .. } => { let o = non_zero_status(status); (o ?? 502u16, o, "upstream_http_error", message.clone()) },
         .EgressDenied { message } => (403u16, .None, "egress_denied", message.clone()),
         .RedirectForbidden { status, .. } => (502u16, non_zero_status(status), "redirect_forbidden", "upstream redirect blocked"),
         .Timeout { phase } => (504u16, .Some(504u16), "upstream_timeout", "timeout during ${phase}"),
@@ -192,10 +226,10 @@ fn map_adapter_err(err: providers.AdapterError) -> (u16, Option<u16>, str, str) 
 
 /// Dispatches an HTTP provider request, mutating `dedup` in place so `provider_response_id` persists.
 fn dispatch_http_provider(
-    prof: model.ProviderProfile, req: model.ChatRequest, policy: security.EgressPolicy, mut dedup: providers.ResponseIdDedup,
-) -> providers.AdapterOutcome needs { std.sys.Env, http.Client } fails { providers.AdapterError } {
+    prof: model.ProviderProfile, req: model.ChatRequest, policy: security.EgressPolicy, mut dedup: providers.ResponseIdDedup, creds: CredCache,
+) -> providers.AdapterOutcome needs { http.Client } fails { providers.AdapterError } {
     let adapter_cfg = providers.HttpAdapterConfig.from_profile(prof)?
-    let cred: Option<model.SecretCredential> = model.resolve_credential(prof) catch { e => fail providers.AdapterError.InvalidConfig { message: std.text.show(e) } }
+    let cred: Option<model.SecretCredential> = lookup_cached_cred(creds, prof)?
     defer { if move cred is .Some(c) { model.SecretCredential.wipe(move c) } }
     providers.execute_chat(adapter_cfg, req, cred, policy, mut dedup)?
 }
@@ -255,21 +289,15 @@ fn record_outcome(mut rt: PoolRuntime, name: str, ok: bool, opt_st: Option<u16>,
 
 /// Executes a routed chat request against `rt`, persisting `provider_response_id` dedup in `rt.dedup`.
 fn dispatch_chat_with_runtime(mut rt: PoolRuntime, req: model.ChatRequest, preferred: Option<str>, now_ns: u64) -> (server.ChatExecution, bool)
-    needs { std.sys.Env, http.Client, providers.AcpTransport } fails { server.GatewayBackendError }
+    needs { http.Client, providers.AcpTransport } fails { server.GatewayBackendError }
 {
     rt.requests_total = rt.requests_total + 1u64
     let .Some(primary) = select_primary_provider(rt.cfg, preferred, req.model) else {
         rt.failures_total = rt.failures_total + 1u64; fail server.GatewayBackendError { status: 503u16, code: "no_provider", message: "no enabled provider available" }
     }
-    let decision = rt.router.route(primary, req, est_tokens(req), now_ns) catch {
-        e => { rt.failures_total = rt.failures_total + 1u64; fail server.GatewayBackendError { status: 503u16, code: "route_unavailable", message: std.text.show(e) } },
-    }
-    let .Some(prof) = find_profile(rt.cfg, decision.provider) else {
-        rt.failures_total = rt.failures_total + 1u64; fail server.GatewayBackendError { status: 500u16, code: "provider_missing", message: "routed provider missing from config" }
-    }
-    let lease = rt.pool.acquire_for_request(req, prof.name, now_ns) catch {
-        e => { rt.failures_total = rt.failures_total + 1u64; fail server.GatewayBackendError { status: 503u16, code: "pool_unavailable", message: std.text.show(e) } },
-    }
+    let decision = rt.router.route(primary, req, est_tokens(req), now_ns) catch { e => { rt.failures_total = rt.failures_total + 1u64; fail server.GatewayBackendError { status: 503u16, code: "route_unavailable", message: std.text.show(e) } } }
+    let .Some(prof) = find_profile(rt.cfg, decision.provider) else { rt.failures_total = rt.failures_total + 1u64; fail server.GatewayBackendError { status: 500u16, code: "provider_missing", message: "routed provider missing from config" } }
+    let lease = rt.pool.acquire_for_request(req, prof.name, now_ns) catch { e => { rt.failures_total = rt.failures_total + 1u64; fail server.GatewayBackendError { status: 503u16, code: "pool_unavailable", message: std.text.show(e) } } }
     let was_warm: bool = pool.SessionLease.is_warm(lease); let fc: u64 = if decision.is_fallback { 1u64 } else { 0u64 }
     if prof.kind == .AcpStdio {
         match try { dispatch_acp_provider(prof, req, now_ns)? } {
@@ -278,7 +306,7 @@ fn dispatch_chat_with_runtime(mut rt: PoolRuntime, req: model.ChatRequest, prefe
         }
     }
     // Pass `mut rt.dedup` directly (never a copy) so provider_response_id dedup persists across requests.
-    match try { dispatch_http_provider(prof, req, build_egress_policy(rt.cfg, req.policy), mut rt.dedup)? } {
+    match try { dispatch_http_provider(prof, req, build_egress_policy(rt.cfg, req.policy), mut rt.dedup, rt.creds)? } {
         .Ok(outcome) => {
             if outcome.duplicate_response_id { rt.duplicate_ids = rt.duplicate_ids + 1u64 }
             rt.pool.release(move lease, true, now_ns); record_outcome(mut rt, prof.name, true, .None, "", outcome.response.duration_ms, now_ns)
@@ -292,10 +320,12 @@ fn dispatch_chat_with_runtime(mut rt: PoolRuntime, req: model.ChatRequest, prefe
     }
 }
 
-fn release_rt(move sh: std.sync.Shared<std.sync.Mutex<PoolRuntime>>) { std.sync.Shared.release_mutex<PoolRuntime>(move sh) }
+fn release_rt(move sh: std.sync.Shared<std.sync.Mutex<PoolRuntime>>) { std.sync.Shared.release_mutex_with<PoolRuntime>(move sh, { move rt => wipe_runtime(move rt) }) }
 
+// Avoid `std.sys.Env` here: Blood 0.0.26 rejects non-shareable `std.sys.Env` alongside `http.Client.Live`
+// with `[access] worker_violation` on callers of the provided service.
 layer RuntimeGatewayBackend(move rt_sh: std.sync.Shared<std.sync.Mutex<PoolRuntime>>): server.GatewayBackend
-    needs { std.sys.Env, http.Client, providers.AcpTransport, std.sys.Clock }
+    needs { http.Client, providers.AcpTransport, std.sys.Clock }
 {
     defer release_rt(move rt_sh)
     fn chat(req: model.ChatRequest) -> server.ChatExecution fails { server.GatewayBackendError } {
@@ -316,7 +346,7 @@ layer RuntimeGatewayBackend(move rt_sh: std.sync.Shared<std.sync.Mutex<PoolRunti
 }
 
 layer RuntimeMcpBackend(move rt_sh: std.sync.Shared<std.sync.Mutex<PoolRuntime>>): server.McpBackend
-    needs { std.sys.Env, http.Client, providers.AcpTransport, std.sys.Clock }
+    needs { http.Client, providers.AcpTransport, std.sys.Clock }
 {
     defer release_rt(move rt_sh)
     fn status_json() -> str { let now_ns = std.sys.Clock.now(); rt_sh.with_mutex { mut rt => runtime_status_json(mut rt, now_ns) } }
@@ -365,7 +395,7 @@ fn run_serve(opts: CliOptions, raw_args: Vec<str>) -> u8
     let tt_cfg = telemetry.resolve_from_env(raw_args, cfg)
     let listener = server.listen_hardened(srv_cfg) catch { e => { write_err("bloodpool serve: ${std.text.show(e)}"); return 1u8 } }
     defer std.sys.Net.close_quiet(move listener)
-    let rt = build_runtime(cfg) catch { e => { write_err("bloodpool serve: ${e.message}"); return 1u8 } }
+    let rt = build_runtime(cfg, preload_credentials(cfg)) catch { e => { write_err("bloodpool serve: ${e.message}"); return 1u8 } }
     let rt_sh = std.sync.Shared.new_mutex<PoolRuntime>(rt)
     let daemon = server.GatewayDaemon.new(srv_cfg, tt_cfg)
     write_line("bloodpool listening on ${sock} (uid=${uid}, telltale=${tt_cfg.enabled})")
@@ -408,7 +438,7 @@ fn run_doctor(opts: CliOptions, raw_args: Vec<str>) -> u8 needs { std.sys.Env, s
 fn run_mcp(opts: CliOptions) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client, providers.AcpTransport } {
     let cfg = load_config(opts) catch { e => { write_err("bloodpool mcp: ${e.message}"); return 1u8 } }
     let mcp_srv = server.McpServer.new(server.McpServerConfig { default_policy: cfg.default_policy }) catch { e => { write_err("bloodpool mcp: ${std.text.show(e)}"); return 1u8 } }
-    let rt = build_runtime(cfg) catch { e => { write_err("bloodpool mcp: ${e.message}"); return 1u8 } }
+    let rt = build_runtime(cfg, preload_credentials(cfg)) catch { e => { write_err("bloodpool mcp: ${e.message}"); return 1u8 } }
     let rt_sh = std.sync.Shared.new_mutex<PoolRuntime>(rt)
     provide { RuntimeMcpBackend(move rt_sh) } {
         let _ = server.McpServer.serve_stdio(move mcp_srv) catch { e => { write_err("bloodpool mcp: ${std.text.show(e)}"); return 1u8 } }
@@ -426,7 +456,8 @@ fn run_chat(opts: CliOptions) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Uni
         write_line(body); return if status == 200u16 { 0u8 } else { 1u8 }
     }
     let cfg = load_config(opts) catch { e => { write_err("bloodpool chat: ${e.message}"); return 1u8 } }
-    let rt = build_runtime(cfg) catch { e => { write_err("bloodpool chat: ${e.message}"); return 1u8 } }
+    let rt = build_runtime(cfg, preload_credentials(cfg)) catch { e => { write_err("bloodpool chat: ${e.message}"); return 1u8 } }
+    defer wipe_runtime(move rt)
     let req = model.ChatRequest {
         request_id: "cli-1", model: model_name, messages: [model.Message { role: .User, content: prompt }],
         system_prompt: opts.system.clone(), tools: Vec.new<model.ToolDefinition>(), max_tokens: opts.max_tokens, policy: cfg.default_policy,
