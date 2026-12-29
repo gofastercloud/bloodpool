@@ -1,0 +1,381 @@
+/// Deterministic unit tests for `bloodpool.telemetry.telltale`.
+/// Zero wall-clock sleeps, zero `pub` items, and direct top-level assertions in every test block.
+namespace bloodpool.telemetry
+
+struct FakeClockState { now_ns: u64, step_ns: u64, calls: u64 }
+
+fn new_clock(start_ns: u64, step_ns: u64) -> std.sync.Shared<std.sync.Mutex<FakeClockState>> {
+    std.sync.Shared.new_mutex<FakeClockState>(FakeClockState { now_ns: start_ns, step_ns, calls: 0u64 })
+}
+
+fn release_clock(move s: std.sync.Shared<std.sync.Mutex<FakeClockState>>) {
+    std.sync.Shared.release_mutex<FakeClockState>(move s)
+}
+
+layer FakeTelltaleClock(move shared: std.sync.Shared<std.sync.Mutex<FakeClockState>>): TelltaleClock {
+    defer release_clock(move shared)
+    fn now_ns() -> u64 {
+        shared.with_mutex { mut st =>
+            let cur: u64 = st.now_ns
+            st.calls = st.calls + 1u64
+            st.now_ns = if st.now_ns > std.u64.MAX - st.step_ns { std.u64.MAX } else { st.now_ns + st.step_ns }
+            cur
+        }
+    }
+}
+
+enum WriteStep { Ok { count: u64 }, Partial { count: u64 }, Err { err: TelltaleTransportError } }
+enum ReadStep { Data { text: str }, Eof, Err { err: TelltaleTransportError } }
+
+fn clone_write(w: WriteStep) -> WriteStep {
+    match w { .Ok { count } => .Ok { count }, .Partial { count } => .Partial { count }, .Err { err } => .Err { err } }
+}
+fn clone_read(r: ReadStep) -> ReadStep {
+    match r { .Data { text } => .Data { text: text.clone() }, .Eof => .Eof, .Err { err } => .Err { err } }
+}
+
+struct FakeTransportState {
+    probe: TelltaleSocketInfo, connect_err: Option<TelltaleTransportError>,
+    writes: Vec<WriteStep>, write_idx: u64,
+    reads: Vec<ReadStep>, read_idx: u64,
+    connect_calls: u64, close_calls: u64, probe_calls: u64,
+    last_path: str, captured_bytes: Vec<u8>,
+}
+
+fn new_transport(
+    probe: TelltaleSocketInfo, connect_err: Option<TelltaleTransportError>,
+    move writes: Vec<WriteStep>, move reads: Vec<ReadStep>,
+) -> std.sync.Shared<std.sync.Mutex<FakeTransportState>> {
+    std.sync.Shared.new_mutex<FakeTransportState>(FakeTransportState {
+        probe, connect_err, writes, write_idx: 0u64, reads, read_idx: 0u64,
+        connect_calls: 0u64, close_calls: 0u64, probe_calls: 0u64,
+        last_path: "", captured_bytes: Vec.new<u8>(),
+    })
+}
+
+fn release_transport(move s: std.sync.Shared<std.sync.Mutex<FakeTransportState>>) {
+    std.sync.Shared.release_mutex<FakeTransportState>(move s)
+}
+
+layer FakeTelltaleTransport(move shared: std.sync.Shared<std.sync.Mutex<FakeTransportState>>): TelltaleTransport {
+    defer release_transport(move shared)
+    fn probe_socket(path: str) -> TelltaleSocketInfo {
+        shared.with_mutex { mut st => st.probe_calls = st.probe_calls + 1u64; st.last_path = path.clone(); st.probe }
+    }
+    fn connect(path: str) -> u64 fails { TelltaleTransportError } {
+        shared.with_mutex { mut st =>
+            st.connect_calls = st.connect_calls + 1u64
+            st.last_path = path.clone()
+            if st.connect_err is .Some(err) { fail err }
+            7u64
+        }
+    }
+    fn write_chunk(_conn_id: u64, bytes: [u8]) -> u64 fails { TelltaleTransportError } {
+        shared.with_mutex { mut st =>
+            let step: WriteStep = if st.write_idx < st.writes.len() {
+                let s = clone_write(st.writes[st.write_idx]); st.write_idx = st.write_idx + 1u64; s
+            } else { .Ok { count: bytes.len() } }
+            match step {
+                .Ok { count } => {
+                    let take: u64 = if count > bytes.len() { bytes.len() } else { count }
+                    for i in 0u64..take { st.captured_bytes.push(bytes[i]) }
+                    take
+                },
+                .Partial { count } => {
+                    let take: u64 = if count > bytes.len() { bytes.len() } else { count }
+                    for i in 0u64..take { st.captured_bytes.push(bytes[i]) }
+                    take
+                },
+                .Err { err } => fail err,
+            }
+        }
+    }
+    fn read_chunk(_conn_id: u64, _max_bytes: u64) -> Vec<u8> fails { TelltaleTransportError } {
+        shared.with_mutex { mut st =>
+            if st.read_idx >= st.reads.len() { return Vec.new<u8>() }
+            let step = clone_read(st.reads[st.read_idx]); st.read_idx = st.read_idx + 1u64
+            match step { .Data { text } => std.bytes.of_str(text), .Eof => Vec.new<u8>(), .Err { err } => fail err }
+        }
+    }
+    fn close(_conn_id: u64) { shared.with_mutex { mut st => st.close_calls = st.close_calls + 1u64 } }
+}
+
+fn ok_probe() -> TelltaleSocketInfo { TelltaleSocketInfo { exists: true, is_socket: true, dir_mode: REQUIRED_DIR_MODE } }
+
+fn sample_cfg() -> TelltaleConfig {
+    TelltaleConfig { enabled: true, socket_path: "/run/user/1000/telltale/telltale.sock", timeout_ms: 50u64, max_polls: 8u64, require_0700_dir: true, max_response_bytes: 1_024u64 }
+}
+
+fn sample_req_metrics() -> TelltaleRequestMetrics {
+    TelltaleRequestMetrics {
+        provider: "matilda_au", model: "matilda-1\"quote",
+        tokens_input: 120u64, tokens_output: 45u64, tokens_cached: 30u64,
+        ttft_ms: 82u64, req_duration_ms: 340u64, pool_warm_hit: true,
+        failover_count: 1u64, dlp_redactions: 2u64, cost_usd_micros: 1_550u64,
+        timestamp_ns: 9_000_000u64,
+    }
+}
+
+fn sample_batch() -> Vec<TelltaleSample> { build_request_samples(sample_req_metrics()) }
+
+test "CLI flag, env, and gateway config resolution precedence" {
+    let (u1, d1) = parse_cli_flags(["--telltale-uds", "/run/t/cli.sock"])
+    assert(u1 == .Some("/run/t/cli.sock") && !d1)
+    let (u2, d2) = parse_cli_flags(["--telltale-uds=/run/t/eq.sock", "--no-telltale"])
+    assert(u2 == .Some("/run/t/eq.sock") && d2)
+
+    let c_disabled = resolve_telltale_config(.Some("/run/t/cli.sock"), true, .Some("/run/t/env.sock"), .Some("/run/t/cfg.sock"), true, .Some("/run/user/1000"), 50u64)
+    assert(!c_disabled.enabled && c_disabled.socket_path.is_empty())
+    let c_cfg_off = resolve_telltale_config(.Some("/run/t/cli.sock"), false, .None, .None, false, .Some("/run/user/1000"), 50u64)
+    assert(!c_cfg_off.enabled)
+    let c_cli = resolve_telltale_config(.Some("/run/t/cli.sock"), false, .Some("/run/t/env.sock"), .Some("/run/t/cfg.sock"), true, .Some("/run/user/1000"), 25u64)
+    assert(c_cli.enabled && c_cli.socket_path == "/run/t/cli.sock" && c_cli.timeout_ms == 25u64)
+    let c_env = resolve_telltale_config(.None, false, .Some("/run/t/env.sock"), .Some("/run/t/cfg.sock"), true, .Some("/run/user/1000"), 0u64)
+    assert(c_env.socket_path == "/run/t/env.sock" && c_env.timeout_ms == DEFAULT_TIMEOUT_MS)
+    let c_cfg = resolve_telltale_config(.None, false, .Some("  "), .Some("/run/t/cfg.sock"), true, .Some("/run/user/1000"), 50u64)
+    assert(c_cfg.socket_path == "/run/t/cfg.sock")
+    let c_rt = resolve_telltale_config(.None, false, .None, .None, true, .Some("/run/user/1000"), 50u64)
+    assert(c_rt.socket_path == "/run/user/1000/telltale.sock")
+    let c_none = resolve_telltale_config(.None, false, .None, .None, true, .None, 50u64)
+    assert(!c_none.enabled)
+}
+
+test "socket path safety and strict 0700 directory permission checks" {
+    assert(is_valid_socket_path("/run/user/1000/telltale/telltale.sock"))
+    assert(!is_valid_socket_path(""))
+    assert(!is_valid_socket_path("relative/telltale.sock"))
+    assert(!is_valid_socket_path("/run/../etc/telltale.sock"))
+    assert(!is_valid_socket_path("/run/bad\npath/telltale.sock"))
+    let over: str = "/"
+    for _ in 0u64..110u64 { over.push("a") }
+    assert(!is_valid_socket_path(over))
+    assert(parent_dir("/run/user/1000/telltale/telltale.sock") == "/run/user/1000/telltale")
+    assert(parent_dir("/telltale.sock") == "/")
+    assert(is_0700_safe(448u16))
+    assert(!is_0700_safe(493u16)) // 0755
+    assert(!is_0700_safe(504u16)) // 0770
+    assert(!is_0700_safe(384u16)) // 0600
+}
+
+test "all 9 bloodpool_* metrics encoded safely and framed as POST /v1/ingest" {
+    let samples = sample_batch()
+    assert(samples.len() == 9u64)
+    let payload = encode_ingest_payload(samples)
+    assert(payload.contains("\"namespace\":\"bloodpool\""))
+    assert(payload.contains("bloodpool_tokens_input_total"))
+    assert(payload.contains("bloodpool_tokens_output_total"))
+    assert(payload.contains("bloodpool_tokens_cached_total"))
+    assert(payload.contains("bloodpool_ttft_ms"))
+    assert(payload.contains("bloodpool_req_duration_ms"))
+    assert(payload.contains("bloodpool_pool_warm_hits_total"))
+    assert(payload.contains("bloodpool_failover_total"))
+    assert(payload.contains("bloodpool_dlp_redactions_total"))
+    assert(payload.contains("bloodpool_cost_usd_micros"))
+    assert(payload.contains("matilda-1\\\"quote"))
+
+    let frame = frame_ingest_http_request(payload)
+    assert(frame.starts_with("POST /v1/ingest HTTP/1.1\r\n"))
+    assert(frame.contains("Content-Length: ${payload.len()}\r\n"))
+    assert(frame.contains("Connection: close\r\n\r\n"))
+    assert(parse_http_status("HTTP/1.1 200 OK\r\n\r\n") == .Some(200u16))
+    assert(parse_http_status("HTTP/1.0 204 No Content\r\n\r\n") == .Some(204u16))
+    assert(parse_http_status("HTTP/1.1 503 Unavailable\r\n\r\n") == .Some(503u16))
+    assert(parse_http_status("HTTP/1.1 99 Bad\r\n") == .None)
+    assert(parse_http_status("garbage") == .None)
+}
+
+test "CTO EMITTER-MUTATION: returned emitter persists stats across consecutive emits" {
+    let clk = new_clock(1_000u64, 1_000_000u64)
+    let tr = new_transport(ok_probe(), .None, Vec.new<WriteStep>(), [
+        .Data { text: "HTTP/1.1 200 OK\r\n\r\n" },
+        .Data { text: "HTTP/1.1 204 No Content\r\n\r\n" },
+    ])
+    let tr_obs = tr.share()
+    let e0 = TelltaleEmitter.new(sample_cfg())
+    let (s1, o1, e2, o2) = provide { FakeTelltaleClock(move clk), FakeTelltaleTransport(move tr) } {
+        let (mid, first) = TelltaleEmitter.emit_request(move e0, sample_req_metrics())
+        let mid_stats = TelltaleEmitter.stats(mid)
+        let (fin, second) = TelltaleEmitter.emit_batch(move mid, sample_batch())
+        (mid_stats, first, fin, second)
+    }
+    assert(s1.emitted_batches == 1u64 && s1.emitted_samples == 9u64 && s1.last_status_code == 200u16)
+    assert(TelltaleEmitOutcome.is_emitted(o1) && TelltaleEmitOutcome.is_emitted(o2))
+    assert(o1 == .Emitted { status_code: 200u16, bytes_sent: s1.bytes_sent })
+    assert(o2 == .Emitted { status_code: 204u16, bytes_sent: e2.stats.bytes_sent - s1.bytes_sent })
+    let st = TelltaleEmitter.stats(e2)
+    assert(st.emitted_batches == 2u64)
+    assert(st.emitted_samples == 18u64)
+    assert(st.last_status_code == 204u16)
+    assert(st.bytes_sent > 0u64)
+    assert(st.would_block_retries == 0u64)
+    let (connects, closes, wire) = tr_obs.with_mutex { t =>
+        let txt = std.text.from_utf8_slice(t.captured_bytes) catch { _ => "" }
+        (t.connect_calls, t.close_calls, txt)
+    }
+    std.sync.Shared.release_mutex<FakeTransportState>(move tr_obs)
+    assert(connects == 2u64 && closes == 2u64)
+    assert(wire.starts_with("POST /v1/ingest HTTP/1.1\r\n"))
+}
+
+test "CTO WOULD_BLOCK: read_chunk WouldBlock retries until HTTP 200 arrives" {
+    let clk = new_clock(0u64, 1_000_000u64)
+    let tr = new_transport(ok_probe(), .None, Vec.new<WriteStep>(), [
+        .Err { err: .WouldBlock },
+        .Err { err: .WouldBlock },
+        .Data { text: "HTTP/1.1 200 " },
+        .Err { err: .WouldBlock },
+        .Data { text: "OK\r\n\r\n" },
+    ])
+    let tr_obs = tr.share()
+    let e0 = TelltaleEmitter.new(sample_cfg())
+    let (e1, out) = provide { FakeTelltaleClock(move clk), FakeTelltaleTransport(move tr) } {
+        TelltaleEmitter.emit_batch(move e0, sample_batch())
+    }
+    assert(TelltaleEmitOutcome.is_emitted(out))
+    assert(match out { .Emitted { status_code, .. } => status_code == 200u16, _ => false })
+    assert(e1.stats.emitted_batches == 1u64)
+    assert(e1.stats.would_block_retries == 3u64)
+    assert(e1.stats.noop_timed_out == 0u64)
+    let closes = tr_obs.with_mutex { t => t.close_calls }
+    std.sync.Shared.release_mutex<FakeTransportState>(move tr_obs)
+    assert(closes == 1u64)
+}
+
+test "CTO WOULD_BLOCK: write_chunk retries WouldBlock and handles partial writes" {
+    let clk = new_clock(0u64, 1_000_000u64)
+    let tr = new_transport(ok_probe(), .None, [
+        .Err { err: .WouldBlock },
+        .Partial { count: 25u64 },
+        .Err { err: .WouldBlock },
+    ], [.Data { text: "HTTP/1.1 202 Accepted\r\n\r\n" }])
+    let e0 = TelltaleEmitter.new(sample_cfg())
+    let (e1, out) = provide { FakeTelltaleClock(move clk), FakeTelltaleTransport(move tr) } {
+        TelltaleEmitter.emit_batch(move e0, sample_batch())
+    }
+    assert(TelltaleEmitOutcome.is_emitted(out))
+    assert(e1.stats.last_status_code == 202u16)
+    assert(e1.stats.would_block_retries == 2u64)
+    assert(e1.stats.bytes_sent > 25u64)
+}
+
+test "bounded WouldBlock read loop times out on deadline and on max_polls" {
+    // Deadline expiry: timeout_ms = 4ms (4_000_000ns), clock advances 1ms per call
+    // (0ms start, 1ms pre-connect, 2ms write, 3ms read WouldBlock, 4ms read deadline timeout).
+    let clk1 = new_clock(0u64, 1_000_000u64)
+    let tr1 = new_transport(ok_probe(), .None, Vec.new<WriteStep>(), [
+        .Err { err: .WouldBlock }, .Err { err: .WouldBlock }, .Data { text: "HTTP/1.1 200 OK\r\n\r\n" },
+    ])
+    let cfg1 = sample_cfg(); cfg1.timeout_ms = 4u64; cfg1.max_polls = 20u64
+    let (e1, o1) = provide { FakeTelltaleClock(move clk1), FakeTelltaleTransport(move tr1) } {
+        TelltaleEmitter.emit_batch(move TelltaleEmitter.new(cfg1), sample_batch())
+    }
+    assert(o1 == .NoOpTimedOut && TelltaleEmitOutcome.is_silent_noop(o1))
+    assert(e1.stats.noop_timed_out == 1u64 && e1.stats.would_block_retries == 1u64)
+
+    // Poll-cap expiry: clock does not advance, max_polls = 3 stops infinite spinning.
+    let clk2 = new_clock(0u64, 0u64)
+    let tr2 = new_transport(ok_probe(), .None, Vec.new<WriteStep>(), [
+        .Err { err: .WouldBlock }, .Err { err: .WouldBlock }, .Err { err: .WouldBlock }, .Err { err: .WouldBlock },
+    ])
+    let tr2_obs = tr2.share()
+    let cfg2 = sample_cfg(); cfg2.max_polls = 3u64
+    let (e2, o2) = provide { FakeTelltaleClock(move clk2), FakeTelltaleTransport(move tr2) } {
+        TelltaleEmitter.emit_batch(move TelltaleEmitter.new(cfg2), sample_batch())
+    }
+    let closes2 = tr2_obs.with_mutex { t => t.close_calls }
+    std.sync.Shared.release_mutex<FakeTransportState>(move tr2_obs)
+    assert(o2 == .NoOpTimedOut && e2.stats.noop_timed_out == 1u64 && e2.stats.would_block_retries == 3u64)
+    assert(closes2 == 1u64)
+}
+
+test "silent no-op degradation for disabled, invalid path, absent, non-0700, and pre-connect deadline" {
+    // Disabled
+    let tr_dis = new_transport(ok_probe(), .None, Vec.new<WriteStep>(), Vec.new<ReadStep>())
+    let tr_dis_obs = tr_dis.share()
+    let (ed, od) = provide { FakeTelltaleClock(move new_clock(0u64, 0u64)), FakeTelltaleTransport(move tr_dis) } {
+        TelltaleEmitter.emit_batch(move TelltaleEmitter.new(TelltaleConfig.disabled()), sample_batch())
+    }
+    let dis_probes = tr_dis_obs.with_mutex { t => t.probe_calls }
+    std.sync.Shared.release_mutex<FakeTransportState>(move tr_dis_obs)
+    assert(od == .NoOpDisabled && ed.stats.noop_disabled == 1u64 && dis_probes == 0u64)
+
+    // Invalid path
+    let bad_cfg = sample_cfg(); bad_cfg.socket_path = "not/absolute.sock"
+    let (ei, oi) = provide { FakeTelltaleClock(move new_clock(0u64, 0u64)), FakeTelltaleTransport(move new_transport(ok_probe(), .None, Vec.new<WriteStep>(), Vec.new<ReadStep>())) } {
+        TelltaleEmitter.emit_batch(move TelltaleEmitter.new(bad_cfg), sample_batch())
+    }
+    assert(oi == .NoOpInvalidPath && ei.stats.noop_invalid_path == 1u64)
+
+    // Absent socket
+    let tr_abs = new_transport(TelltaleSocketInfo { exists: false, is_socket: false, dir_mode: REQUIRED_DIR_MODE }, .None, Vec.new<WriteStep>(), Vec.new<ReadStep>())
+    let tr_abs_obs = tr_abs.share()
+    let (ea, oa) = provide { FakeTelltaleClock(move new_clock(0u64, 0u64)), FakeTelltaleTransport(move tr_abs) } {
+        TelltaleEmitter.emit_batch(move TelltaleEmitter.new(sample_cfg()), sample_batch())
+    }
+    let abs_conn = tr_abs_obs.with_mutex { t => t.connect_calls }
+    std.sync.Shared.release_mutex<FakeTransportState>(move tr_abs_obs)
+    assert(oa == .NoOpAbsent && ea.stats.noop_absent == 1u64 && abs_conn == 0u64)
+
+    // Non-0700 parent directory rejected before connect
+    let tr_perm = new_transport(TelltaleSocketInfo { exists: true, is_socket: true, dir_mode: 493u16 }, .None, Vec.new<WriteStep>(), Vec.new<ReadStep>())
+    let tr_perm_obs = tr_perm.share()
+    let (ep, op) = provide { FakeTelltaleClock(move new_clock(0u64, 0u64)), FakeTelltaleTransport(move tr_perm) } {
+        TelltaleEmitter.emit_batch(move TelltaleEmitter.new(sample_cfg()), sample_batch())
+    }
+    let perm_conn = tr_perm_obs.with_mutex { t => t.connect_calls }
+    std.sync.Shared.release_mutex<FakeTransportState>(move tr_perm_obs)
+    assert(op == .NoOpPermissionDenied && ep.stats.noop_permission == 1u64 && perm_conn == 0u64)
+
+    // Deadline already expired before connect: connect must never be called
+    let pre_cfg = sample_cfg(); pre_cfg.timeout_ms = 2u64
+    let tr_pre = new_transport(ok_probe(), .None, Vec.new<WriteStep>(), Vec.new<ReadStep>())
+    let tr_pre_obs = tr_pre.share()
+    let (et, ot) = provide { FakeTelltaleClock(move new_clock(0u64, 10_000_000u64)), FakeTelltaleTransport(move tr_pre) } {
+        TelltaleEmitter.emit_batch(move TelltaleEmitter.new(pre_cfg), sample_batch())
+    }
+    let pre_conn = tr_pre_obs.with_mutex { t => t.connect_calls }
+    std.sync.Shared.release_mutex<FakeTransportState>(move tr_pre_obs)
+    assert(ot == .NoOpTimedOut && et.stats.noop_timed_out == 1u64 && pre_conn == 0u64)
+}
+
+test "connect, write, read, rejection, and malformed HTTP errors degrade silently" {
+    let (e_nf, o_nf) = provide { FakeTelltaleClock(move new_clock(0u64, 0u64)), FakeTelltaleTransport(move new_transport(ok_probe(), .Some(.NotFound), Vec.new<WriteStep>(), Vec.new<ReadStep>())) } {
+        TelltaleEmitter.emit_batch(move TelltaleEmitter.new(sample_cfg()), sample_batch())
+    }
+    assert(o_nf == .NoOpAbsent && e_nf.stats.noop_absent == 1u64)
+
+    let (e_pd, o_pd) = provide { FakeTelltaleClock(move new_clock(0u64, 0u64)), FakeTelltaleTransport(move new_transport(ok_probe(), .Some(.PermissionDenied), Vec.new<WriteStep>(), Vec.new<ReadStep>())) } {
+        TelltaleEmitter.emit_batch(move TelltaleEmitter.new(sample_cfg()), sample_batch())
+    }
+    assert(o_pd == .NoOpPermissionDenied && e_pd.stats.noop_permission == 1u64)
+
+    let (e_to, o_to) = provide { FakeTelltaleClock(move new_clock(0u64, 0u64)), FakeTelltaleTransport(move new_transport(ok_probe(), .Some(.TimedOut), Vec.new<WriteStep>(), Vec.new<ReadStep>())) } {
+        TelltaleEmitter.emit_batch(move TelltaleEmitter.new(sample_cfg()), sample_batch())
+    }
+    assert(o_to == .NoOpTimedOut && e_to.stats.noop_timed_out == 1u64)
+
+    let (e_cr, o_cr) = provide { FakeTelltaleClock(move new_clock(0u64, 0u64)), FakeTelltaleTransport(move new_transport(ok_probe(), .Some(.ConnectionRefused), Vec.new<WriteStep>(), Vec.new<ReadStep>())) } {
+        TelltaleEmitter.emit_batch(move TelltaleEmitter.new(sample_cfg()), sample_batch())
+    }
+    assert(o_cr == .NoOpConnectFailed && e_cr.stats.noop_connect_failed == 1u64)
+
+    let (e_wf, o_wf) = provide { FakeTelltaleClock(move new_clock(0u64, 0u64)), FakeTelltaleTransport(move new_transport(ok_probe(), .None, [.Err { err: .IoError { code: 32i32 } }], Vec.new<ReadStep>())) } {
+        TelltaleEmitter.emit_batch(move TelltaleEmitter.new(sample_cfg()), sample_batch())
+    }
+    assert(o_wf == .NoOpWriteFailed && e_wf.stats.noop_write_failed == 1u64)
+
+    let (e_rf, o_rf) = provide { FakeTelltaleClock(move new_clock(0u64, 0u64)), FakeTelltaleTransport(move new_transport(ok_probe(), .None, Vec.new<WriteStep>(), [.Err { err: .IoError { code: 54i32 } }])) } {
+        TelltaleEmitter.emit_batch(move TelltaleEmitter.new(sample_cfg()), sample_batch())
+    }
+    assert(o_rf == .NoOpReadFailed && e_rf.stats.noop_read_failed == 1u64)
+
+    let (e_rej, o_rej) = provide { FakeTelltaleClock(move new_clock(0u64, 0u64)), FakeTelltaleTransport(move new_transport(ok_probe(), .None, Vec.new<WriteStep>(), [.Data { text: "HTTP/1.1 503 Unavailable\r\n\r\n" }])) } {
+        TelltaleEmitter.emit_batch(move TelltaleEmitter.new(sample_cfg()), sample_batch())
+    }
+    assert(o_rej == .NoOpRejected { status_code: 503u16 } && e_rej.stats.noop_rejected == 1u64 && e_rej.stats.last_status_code == 503u16)
+
+    let (e_bad, o_bad) = provide { FakeTelltaleClock(move new_clock(0u64, 0u64)), FakeTelltaleTransport(move new_transport(ok_probe(), .None, Vec.new<WriteStep>(), [.Data { text: "NOT-HTTP\r\n" }])) } {
+        TelltaleEmitter.emit_batch(move TelltaleEmitter.new(sample_cfg()), sample_batch())
+    }
+    assert(o_bad == .NoOpReadFailed && e_bad.stats.noop_read_failed == 1u64)
+}
