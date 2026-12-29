@@ -2,8 +2,8 @@
 /// `std.crypto.Secret` credential custody, and redacted Show/Json serialisation.
 namespace bloodpool.model
 
-/// Placeholder emitted in place of any redacted secret or header value.
-pub const REDACTED_VALUE: str = "[REDACTED]"
+/// Placeholder aligned with Blood 0.0.26 `std.Redacted` / `std.crypto.Secret` output.
+pub const REDACTED_VALUE: str = "<REDACTED>"
 
 /// Errors raised when parsing, validating, or loading gateway configuration.
 @derive(Eq, Show)
@@ -31,9 +31,16 @@ pub fn SecretCredential.new(label: str, move bytes: Vec<u8>) -> SecretCredential
     SecretCredential { inner: std.crypto.Secret.new<Vec<u8>>(move bytes), label: label.clone() }
 }
 
-/// Copies UTF-8 credential text into a wiped linear `SecretCredential`.
+/// Moves credential bytes from `src` into a linear `SecretCredential`, wiping `src` in place
+/// via Blood 0.0.26 `std.crypto.Secret.from_mut` (`Wipe + std.Storable`).
+pub fn SecretCredential.from_mut(label: str, mut src: Vec<u8>) -> SecretCredential {
+    SecretCredential { inner: std.crypto.Secret.from_mut<Vec<u8>>(mut src), label: label.clone() }
+}
+
+/// Copies UTF-8 credential text into a wiped linear `SecretCredential`, wiping the staging buffer.
 pub fn SecretCredential.from_str(label: str, value: str) -> SecretCredential {
-    SecretCredential.new(label, std.bytes.of_str(value))
+    let staging: Vec<u8> = std.bytes.of_str(value)
+    SecretCredential.from_mut(label, mut staging)
 }
 
 /// Borrows the non-sensitive label identifying this credential.
@@ -62,13 +69,18 @@ pub fn SecretCredential.wipe(move c: SecretCredential) {
     std.crypto.Secret.wipe<Vec<u8>>(move inner)
 }
 
-/// Emits a redacted representation for diagnostic formatting.
+/// Emits a redacted representation using Blood 0.0.26 native `std.Redacted<str>` JSON encoding.
 pub fn SecretCredential.to_redacted_json(c: SecretCredential) -> str {
-    "{\"label\":${std.json.encode<str>(c.label)},\"value\":\"${REDACTED_VALUE}\"}"
+    let masked: std.Redacted<str> = std.Redacted.new<str>(REDACTED_VALUE.clone())
+    "{\"label\":${std.json.encode<str>(c.label)},\"value\":${std.json.encode<std.Redacted<str>>(masked)}}"
 }
 
 impl std.Show for SecretCredential {
-    fn show(x: SecretCredential, mut s: str) { s.push("SecretCredential(${x.label}: ${REDACTED_VALUE})") }
+    fn show(x: SecretCredential, mut s: str) {
+        s.push("SecretCredential(${x.label}: ")
+        std.Show.show(x.inner, mut s)
+        s.push(")")
+    }
 }
 
 /// Per-provider rate-limiting and concurrency configuration.
@@ -149,12 +161,14 @@ priv fn has_crlf(s: str) -> bool {
 }
 
 priv fn show_redacted_headers(headers: Map<str, str>, mut s: str) {
+    let masked: std.Redacted<str> = std.Redacted.new<str>(REDACTED_VALUE.clone())
     s.push("{")
     let ks = headers.keys_view()
     for i in 0..ks.len() {
         if i > 0u64 { s.push(", ") }
         std.Show.show(ks[i], mut s)
-        s.push(": ${REDACTED_VALUE}")
+        s.push(": ")
+        std.Show.show(masked, mut s)
     }
     s.push("}")
 }
@@ -167,13 +181,14 @@ priv fn put_json_field<T: std.Json>(mut out: [u8], mut at: u64, first: bool, nam
 }
 
 priv fn put_json_redacted_headers(headers: Map<str, str>, mut out: [u8], mut at: u64) {
+    let masked: std.Redacted<str> = std.Redacted.new<str>(REDACTED_VALUE.clone())
     std.json.put(mut out, mut at, ",\"headers\":{")
     let ks = headers.keys_view()
     for i in 0..ks.len() {
         if i > 0u64 { std.json.put(mut out, mut at, ",") }
         std.Json.to_json(ks[i], mut out, mut at)
         std.json.put(mut out, mut at, ":")
-        std.Json.to_json(REDACTED_VALUE, mut out, mut at)
+        std.Json.to_json(masked, mut out, mut at)
     }
     std.json.put(mut out, mut at, "}")
 }
@@ -299,7 +314,7 @@ priv fn yaml_str_opt(doc: yaml.Doc, map_id: yaml.NodeId, k: str) -> Option<str> 
 priv fn yaml_bool_or(doc: yaml.Doc, map_id: yaml.NodeId, k: str, fallback: bool) -> bool fails { ConfigError } {
     let .Some(nid) = doc.get(map_id, k) else { return fallback }
     let .Some(v) = doc.as_bool(nid) else {
-        fail .InvalidValue { field: k.clone(), value: doc.as_str(nid) ?? "", message: "expected boolean" }
+        fail .InvalidValue { field: k.clone(), value: REDACTED_VALUE, message: "expected boolean" }
     }
     v
 }
@@ -307,7 +322,7 @@ priv fn yaml_bool_or(doc: yaml.Doc, map_id: yaml.NodeId, k: str, fallback: bool)
 priv fn yaml_u64_or(doc: yaml.Doc, map_id: yaml.NodeId, k: str, fallback: u64) -> u64 fails { ConfigError } {
     let .Some(nid) = doc.get(map_id, k) else { return fallback }
     let .Some(v) = doc.as_u64(nid) else {
-        fail .InvalidValue { field: k.clone(), value: doc.as_str(nid) ?? "", message: "expected unsigned integer" }
+        fail .InvalidValue { field: k.clone(), value: REDACTED_VALUE, message: "expected unsigned integer" }
     }
     v
 }
@@ -341,7 +356,7 @@ priv fn yaml_str_map(doc: yaml.Doc, map_id: yaml.NodeId, k: str) -> Map<str, str
 priv fn parse_residency_field(doc: yaml.Doc, map_id: yaml.NodeId, k: str) -> DataResidency fails { ConfigError } {
     let .Some(raw) = yaml_str_opt(doc, map_id, k) else { return .Any }
     let .Some(parsed) = DataResidency.from_str(raw) else {
-        fail .InvalidValue { field: k.clone(), value: raw, message: "unknown residency policy" }
+        fail .InvalidValue { field: k.clone(), value: REDACTED_VALUE, message: "unknown residency policy" }
     }
     parsed
 }
@@ -376,7 +391,7 @@ priv fn parse_provider(doc: yaml.Doc, pid: yaml.NodeId) -> ProviderProfile fails
     if doc.kind(pid) != .Map { fail .InvalidSchema { field: "providers[]", message: "provider entry must be a mapping" } }
     let name: str = yaml_str_opt(doc, pid, "name") ?? ""
     let .Some(kind_raw) = yaml_str_opt(doc, pid, "kind") else { fail .InvalidSchema { field: "provider.kind", message: "provider '${name}' missing kind" } }
-    let .Some(kind) = ProviderKind.from_str(kind_raw) else { fail .InvalidValue { field: "provider.kind", value: kind_raw, message: "unsupported provider kind" } }
+    let .Some(kind) = ProviderKind.from_str(kind_raw) else { fail .InvalidValue { field: "provider.kind", value: REDACTED_VALUE, message: "unsupported provider kind" } }
     let cred_env = yaml_str_opt(doc, pid, "cred_env")
     ProviderProfile {
         name, kind,
@@ -400,7 +415,7 @@ priv fn parse_provider(doc: yaml.Doc, pid: yaml.NodeId) -> ProviderProfile fails
 /// Parses and validates a [[GatewayConfig]] from YAML 1.2.2 text using strict `pkg/yaml` limits.
 pub fn load_yaml(input: str) -> GatewayConfig fails { ConfigError } {
     let opts = yaml.Options { max_depth: 32u64, max_nodes: 16_384u64, max_alias_expansions: 64u64, max_decoded_bytes: 1_048_576u64, max_input_bytes: 1_048_576u64, allow_duplicate_keys: false, validate_aliases: true, hash_seed: 0u64 }
-    let doc = yaml.parse_with(input, opts) catch { e => fail .YamlParse { message: std.text.show(e) } }
+    let doc = yaml.parse_with(input, opts) catch { e => fail .YamlParse { message: "${e.kind} at line ${e.line}, col ${e.col}" } }
     let .Some(root) = doc.root_id() else { fail .InvalidSchema { field: "root", message: "empty YAML document" } }
     if doc.kind(root) != .Map { fail .InvalidSchema { field: "root", message: "top-level YAML document must be a mapping" } }
     let .Some(plist) = doc.get(root, "providers") else { fail .NoProviders }

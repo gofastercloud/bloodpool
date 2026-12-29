@@ -26,8 +26,11 @@ impl std.Show for DlpError {
         match e {
             .EmptyUrl => s.push("EmptyUrl"),
             .MalformedUrl { reason } => s.push("MalformedUrl { reason: ${reason} }"),
-            // Redact unconditionally so credential-in-scheme strings never leak via Show.
-            .UnsupportedScheme { scheme: _ } => s.push("UnsupportedScheme { scheme: ${bloodpool.model.REDACTED_VALUE} }"),
+            // Delegate unconditionally to native std.Redacted Show so credential-in-scheme strings never leak.
+            .UnsupportedScheme { scheme: _ } => {
+                let masked: std.Redacted<str> = std.Redacted.new<str>(bloodpool.model.REDACTED_VALUE.clone())
+                s.push("UnsupportedScheme { scheme: "); std.Show.show(masked, mut s); s.push(" }")
+            },
             .UserInfoForbidden => s.push("UserInfoForbidden"),
             .HostNotAllowed { host } => s.push("HostNotAllowed { host: ${host} }"),
             .SsrfBlocked { host, reason } => s.push("SsrfBlocked { host: ${host}, reason: ${reason} }"),

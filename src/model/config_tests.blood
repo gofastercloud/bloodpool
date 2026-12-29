@@ -8,6 +8,15 @@ fn build_probe_value(prefix: str, suffix: str) -> str {
     s
 }
 
+fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    out.to_str() catch { _ => s.clone() }
+}
+
 fn push_yaml_kv(mut doc: str, indent: str, field: str, value: str) {
     doc.push(indent)
     doc.push(field)
@@ -326,5 +335,96 @@ test "load_yaml_file and resolve_credential work with deterministic test layers"
             assert(!std.text.show(cred).contains(synthetic))
             SecretCredential.wipe(move cred)
         }
+    }
+}
+
+test "security regression: SecretCredential.from_mut wipes source and matches native std.Redacted Show/Json" {
+    let probe_val: str = build_probe_value("MutWipeProbe", "4242Zeta")
+    let probe_lower: str = lower_ascii(probe_val)
+    let masked: std.Redacted<str> = std.Redacted.new<str>(probe_val.clone())
+    assert(std.text.show(masked) == REDACTED_VALUE)
+    assert(!lower_ascii(std.text.show(masked)).contains(probe_lower))
+    assert(std.json.encode<std.Redacted<str>>(masked) == "\"${REDACTED_VALUE}\"")
+    assert(!lower_ascii(std.json.encode<std.Redacted<str>>(masked)).contains(probe_lower))
+
+    let staging: Vec<u8> = std.bytes.of_str(probe_val)
+    let expected_len: u64 = staging.len()
+    let cred = SecretCredential.from_mut("primary-mut", mut staging)
+    assert(staging.is_empty())
+    assert(SecretCredential.with_bytes<u64>(cred, { bs => bs.len() }) == expected_len)
+
+    let shown: str = std.text.show(cred)
+    assert(shown == "SecretCredential(primary-mut: ${REDACTED_VALUE})")
+    assert(!lower_ascii(shown).contains(probe_lower))
+
+    let json_txt: str = SecretCredential.to_redacted_json(cred)
+    assert(json_txt.contains("\"${REDACTED_VALUE}\""))
+    assert(!lower_ascii(json_txt).contains(probe_lower))
+
+    SecretCredential.wipe(move cred)
+}
+
+test "security regression: zero secret leakage across Show, Json, and ConfigError diagnostics" {
+    let probe_val: str = build_probe_value("ZeroLeakErr", "7788Omega")
+    let probe_lower: str = lower_ascii(probe_val)
+
+    // ProviderProfile and GatewayConfig Show/Json emit native std.Redacted marker and never leak raw values.
+    let p = sample_provider("edge", .OpenAiCompat)
+    p.headers.insert("Authorization", probe_val.clone())
+    p.headers.insert("x-trace-id", probe_val.clone())
+    let p_shown: str = std.text.show(p)
+    let p_json: str = std.json.encode<ProviderProfile>(p)
+    assert(p_shown.contains(REDACTED_VALUE) && !lower_ascii(p_shown).contains(probe_lower))
+    assert(p_json.contains("\"${REDACTED_VALUE}\"") && !lower_ascii(p_json).contains(probe_lower))
+
+    let cfg = GatewayConfig {
+        default_policy: ZdrPolicy.default(),
+        allowed_hosts: Vec.new<str>(),
+        providers: [p],
+    }
+    let cfg_shown: str = std.text.show(cfg)
+    let cfg_json: str = std.json.encode<GatewayConfig>(cfg)
+    assert(cfg_shown.contains(REDACTED_VALUE) && !lower_ascii(cfg_shown).contains(probe_lower))
+    assert(cfg_json.contains("\"${REDACTED_VALUE}\"") && !lower_ascii(cfg_json).contains(probe_lower))
+
+    // Forbidden header error, CR/LF header error, invalid typed fields, and YAML parse errors must not echo values.
+    let hdr_err: str = try {
+        let _ = validate_provider(cfg.providers[0])?
+        ""
+    } catch { e => std.text.show(e) }
+    assert(!hdr_err.is_empty() && !lower_ascii(hdr_err).contains(probe_lower))
+
+    let crlf_p = sample_provider("crlf-leak", .Ollama)
+    crlf_p.headers.insert("x-meta", "${probe_val}\r\nbad: 1")
+    let crlf_err: str = try {
+        let _ = validate_provider(crlf_p)?
+        ""
+    } catch { e => std.text.show(e) }
+    assert(!crlf_err.is_empty() && !lower_ascii(crlf_err).contains(probe_lower))
+
+    let bad_yamls: Vec<str> = [
+        "providers:\n  - name: b1\n    kind: ollama\n    endpoint: http://127.0.0.1:11434\n    enabled: \"${probe_val}\"\n",
+        "providers:\n  - name: b2\n    kind: ollama\n    endpoint: http://127.0.0.1:11434\n    priority: \"${probe_val}\"\n",
+        "providers:\n  - name: b3\n    kind: ollama\n    endpoint: http://127.0.0.1:11434\n    residency: \"${probe_val}\"\n",
+        "providers:\n  - name: b4\n    kind: \"${probe_val}\"\n    endpoint: http://127.0.0.1:11434\n",
+        "providers:\n  - name: b5\n    ${probe_val}: [unterminated\n",
+    ]
+    for bad_in in bad_yamls {
+        let err_txt: str = try {
+            let _ = load_yaml(bad_in)?
+            ""
+        } catch { e => std.text.show(e) }
+        assert(!err_txt.is_empty() && !lower_ascii(err_txt).contains(probe_lower))
+    }
+
+    let missing_p = sample_provider("missing-cred", .Gemini)
+    missing_p.cred_env = .Some("BP_UNSET_PROBE_VAR")
+    provide { std.sys.Env.Test } {
+        let missing_err: str = try {
+            let res = resolve_credential(missing_p)?
+            if move res is .Some(c) { SecretCredential.wipe(move c) }
+            ""
+        } catch { e => std.text.show(e) }
+        assert(!missing_err.is_empty() && missing_err.contains("BP_UNSET_PROBE_VAR"))
     }
 }
