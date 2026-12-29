@@ -430,3 +430,110 @@ test "RuntimeGatewayBackend serves health, status, and chat without requiring st
     assert(status_body.contains("\"providers\":["))
     assert(exec.response.content == "gw-ok")
 }
+
+fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+fn match_at(haystack: str, pos: u64, needle: str) -> bool {
+    if pos + needle.len() > haystack.len() { return false }
+    for j in 0u64..needle.len() {
+        if haystack.byte(pos + j) != needle.byte(j) { return false }
+    }
+    true
+}
+
+fn find_legacy_token(raw: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(raw)
+    let p_a = "bs"
+    let t_bs = "${p_a}q"
+    let p_b = "pace"
+    let t_pm = "${p_b}maker"
+    let p_c = "wasm"
+    let t_ws = "${p_c}shark"
+    let p_d = "bd"
+    let t_bd = "${p_d}d"
+    let allow_suffix = "lite"
+    let n = lower.len()
+    for i in 0u64..n {
+        if match_at(lower, i, t_pm) { return .Some(t_pm) }
+        if match_at(lower, i, t_ws) { return .Some(t_ws) }
+        if match_at(lower, i, t_bs) && !match_at(lower, i + t_bs.len(), allow_suffix) {
+            return .Some(t_bs)
+        }
+        if match_at(lower, i, t_bd) {
+            let left_ok = i == 0u64 || !is_ascii_alnum(lower.byte(i - 1u64))
+            let after = i + t_bd.len()
+            let right_ok = after >= n || !is_ascii_alnum(lower.byte(after))
+            if left_ok && right_ok { return .Some(t_bd) }
+        }
+    }
+    .None
+}
+
+fn should_scan_repo_file(name: str) -> bool {
+    name == "LICENSE"
+        || name.ends_with(".md")
+        || name.ends_with(".blood")
+        || name.ends_with(".toml")
+        || name.ends_with(".json")
+        || name.ends_with(".sh")
+        || name.ends_with(".yaml")
+        || name.ends_with(".yml")
+}
+
+fn skip_repo_dir(name: str) -> bool {
+    name == ".git" || name == ".jugular" || name == "target" || name == ".blood"
+}
+
+fn scan_repo_tree(dir: str, mut hits: Vec<str>) -> u64 needs { std.sys.Fs } {
+    let scanned = 0u64
+    let entries = std.sys.Fs.list(dir) catch { _ => return scanned }
+    for entry in entries {
+        let name = entry.name.clone()
+        let path = if dir == "." { name.clone() } else { "${dir}/${name}" }
+        match entry.kind {
+            .Dir => {
+                if !skip_repo_dir(name) {
+                    scanned = scanned + scan_repo_tree(path, mut hits)
+                }
+            },
+            .File => {
+                if should_scan_repo_file(name) {
+                    let text = std.sys.Fs.read_text(path) catch { _ => continue }
+                    scanned = scanned + 1u64
+                    if find_legacy_token(text) is .Some(tok) {
+                        hits.push("${path}:${tok}")
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    scanned
+}
+
+test "regression: repository docs, code, comments, and skill exclude legacy names" {
+    let a = "bs"
+    let b = "pace"
+    let c = "wasm"
+    let d = "bd"
+    assert(find_legacy_token("uses bsqlite and a1bdd9 cleanly").is_none())
+    assert(find_legacy_token("legacy ${a}q ref").is_some())
+    assert(find_legacy_token("LEGACY ${b}maker").is_some())
+    assert(find_legacy_token("old ${c}shark module").is_some())
+    assert(find_legacy_token("run ${d}d_suite").is_some())
+
+    let hits = Vec.new<str>()
+    let scanned = provide { std.sys.SystemFs } {
+        let core_docs = ["README.md", "ARCHITECTURE.md", "SECURITY.md", "SPEC.md", "skills/bloodpool/SKILL.md"]
+        for doc in core_docs {
+            let text = std.sys.Fs.read_text(doc) catch { _ => "" }
+            assert(!text.is_empty())
+            assert(find_legacy_token(text).is_none())
+        }
+        scan_repo_tree(".", mut hits)
+    }
+    assert(scanned >= 5u64)
+    assert(hits.is_empty())
+}

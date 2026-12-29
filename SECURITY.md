@@ -27,7 +27,7 @@ Before any outbound HTTP request is transmitted, `bloodpool.security` enforces:
 - Automatic HTTP redirects are disabled (`max_redirects = 0`, `allow_https_downgrade = false`). Any 3xx response fails closed as `RedirectForbidden`.
 - Connect, first-token, idle, and total request timeouts are mandatory and finite.
 - Response body sizes are strictly bounded (`max_response_bytes`).
-- Streaming and non-streaming `provider_response_id` values are deduplicated in `PoolRuntime.dedup` across requests to prevent duplicate accounting or replay artifacts.
+- Streaming and non-streaming `provider_response_id` values are deduplicated in `PoolRuntime.dedup` across requests to prevent duplicate accounting or replay artefacts.
 
 ### 4. Process Isolation for ACP Workers
 
@@ -48,7 +48,7 @@ Before any outbound HTTP request is transmitted, `bloodpool.security` enforces:
 
 - Telltale socket paths must be absolute, `<= 104` bytes, free of NUL/CR/LF and `..` traversal, and reside in a `0700` directory by default.
 - Post-connect sends and receives are non-blocking and bounded by both deadline and poll count.
-- **Known platform note:** In Blood `0.0.25`, `std.sys.Unix.connect` is blocking with no connect timeout flag. BloodPool mitigates this by validating path, existence, socket kind, and `0700` directory mode before connecting, and degrading silently to a no-op on any failure.
+- **Known platform note:** In Blood `0.0.26`, `std.sys.Unix.connect` is blocking with no connect timeout flag. BloodPool mitigates this by validating path, existence, socket kind, and `0700` directory mode before connecting, and degrading silently to a no-op on any failure.
 
 ### 7. Strict YAML Parsing
 

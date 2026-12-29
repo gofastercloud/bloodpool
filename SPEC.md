@@ -2,7 +2,7 @@
 
 **Package:** `bordersquirrel_bloodpool` (CLI: `bloodpool`)
 **Licence:** MIT Open Source (public repository)
-**Toolchain:** Blood `0.0.25` (generic agent & LLM gateway; zero caller lock-in)
+**Toolchain:** Blood `0.0.26` (generic agent & LLM gateway; zero caller lock-in)
 **Priorities:** Security #1, speed and binary size close behind (`<5 MB` target), native optional Telltale telemetry from the first build.
 
 ## Modules

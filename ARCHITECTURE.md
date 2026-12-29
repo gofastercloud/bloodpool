@@ -1,6 +1,6 @@
 # BloodPool Architecture
 
-BloodPool is a security-first, warm multi-provider agent and LLM multiplexer written in pure Blood (`0.0.25`) under the MIT licence. It enforces strict layering, zero caller lock-in, explicit capability tracking, and optional native telemetry.
+BloodPool is a security-first, warm multi-provider agent and LLM multiplexer written in pure Blood (`0.0.26`) under the MIT licence. It enforces strict layering, zero caller lock-in, explicit capability tracking, and optional native telemetry.
 
 ## Layer Ordering
 
