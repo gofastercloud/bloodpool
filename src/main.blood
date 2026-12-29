@@ -1,0 +1,12 @@
+/// BloodPool — Security-First Warm Multi-Provider Agent & LLM Multiplexer.
+namespace bloodpool
+
+/// Returns the canonical version banner for BloodPool.
+pub fn version_banner() -> str {
+    "bloodpool 0.1.0"
+}
+
+/// CLI entrypoint.
+pub fn main() needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out("${version_banner()}\n") catch { _ => {} }
+}
