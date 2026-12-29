@@ -1,0 +1,361 @@
+/// Deterministic unit and security regression tests for `bloodpool.providers.http_adapters`.
+/// Zero wall-clock sleeps, zero `pub` items, and direct top-level assertions in every test block.
+namespace bloodpool.providers
+
+fn synth_val(prefix: str, suffix: str) -> str {
+    let s: str = prefix.clone()
+    s.push("-")
+    s.push(suffix)
+    s
+}
+
+fn sample_profile(name: str, kind: bloodpool.model.ProviderKind, endpoint: str) -> bloodpool.model.ProviderProfile {
+    bloodpool.model.ProviderProfile {
+        name: name.clone(), kind, endpoint: endpoint.clone(), command: "",
+        args: Vec.new<str>(), model: "test-model", cred_env: .None,
+        headers: Map.new<str, str>(), residency: .Au, zero_retention: true,
+        no_training: true, priority: 1u64, fallbacks: Vec.new<str>(), enabled: true,
+        rate_limit: bloodpool.model.RateLimitConfig {},
+        timeouts: bloodpool.model.TimeoutConfig { connect_ms: 2_000u64, first_token_ms: 5_000u64, request_ms: 15_000u64 },
+    }
+}
+
+fn sample_req(id: str, model: str, stream: bool) -> bloodpool.model.ChatRequest {
+    bloodpool.model.ChatRequest {
+        request_id: id.clone(), model: model.clone(),
+        messages: [bloodpool.model.Message { role: .User, content: "hello" }],
+        system_prompt: .Some("be concise"),
+        tools: Vec.new<bloodpool.model.ToolDefinition>(),
+        max_tokens: .Some(64u64), temperature: .Some(0.2), stream,
+    }
+}
+
+fn allow_policy(host: str, residency: bloodpool.model.DataResidency) -> bloodpool.security.EgressPolicy {
+    bloodpool.security.EgressPolicy {
+        allowed_hosts: [host.clone()],
+        zdr: bloodpool.model.ZdrPolicy { require_zero_retention: true, residency, allow_training: false, allow_fallback_cross_region: false },
+        allow_loopback: true, require_https: false,
+    }
+}
+
+fn exec_no_cred(
+    cfg: HttpAdapterConfig, req: bloodpool.model.ChatRequest,
+    policy: bloodpool.security.EgressPolicy, mut dedup: ResponseIdDedup,
+) -> AdapterOutcome needs { http.Client } fails { AdapterError } {
+    let no_cred: Option<bloodpool.model.SecretCredential> = .None
+    defer { if move no_cred is .Some(c) { bloodpool.model.SecretCredential.wipe(move c) } }
+    execute_chat(cfg, req, no_cred, policy, mut dedup)?
+}
+
+fn sse_stub_route(path: str, body: str) -> http.StubRoute {
+    let hdrs = http.ClientHeaders.new()
+    hdrs.set("content-type", "text/event-stream") catch { _ => () }
+    http.StubRoute.ok(http.Method.Post, http.StubMatch.Exact { path: path.clone() }, 200u16, hdrs, std.bytes.of_str(body))
+}
+
+test "CTO regression: Show redacts extra_headers values and keeps header names" {
+    let profile = sample_profile("ant-au", .Anthropic, "https://api.example.test")
+    let sample_hdr_val: str = synth_val("hdrprobe", "9042zeta")
+    profile.headers.insert("x-tenant-trace", sample_hdr_val.clone())
+    let cfg = HttpAdapterConfig.from_profile(profile)?
+    let shown: str = std.text.show(cfg)
+    assert(shown.contains("x-tenant-trace"))
+    assert(shown.contains(bloodpool.model.REDACTED_VALUE))
+    assert(!shown.contains(sample_hdr_val))
+}
+
+test "CTO regression: from_profile and validate reject credential headers case-insensitively" {
+    let forbidden: Vec<str> = [
+        "authorization", "Authorization", "AUTHORIZATION", " Authorization ",
+        "x-api-key", "X-API-Key", "X-Api-Key",
+        "proxy-authorization", "Proxy-Authorization",
+        "cookie", "Cookie", "COOKIE",
+        "x-auth-token", "X-Auth-Token", "X-AUTH-TOKEN",
+    ]
+    let probe_val: str = synth_val("credhdr", "5518omega")
+    for hdr in forbidden {
+        let profile = sample_profile("sec-check", .OpenAiCompat, "https://oai.example.test")
+        profile.headers.insert(hdr.clone(), probe_val.clone())
+        let rejected_profile: bool = try {
+            let _ = HttpAdapterConfig.from_profile(profile)?
+            false
+        } catch {
+            AdapterError.CredentialHeaderForbidden { .. } => true,
+            _ => false,
+        }
+        assert(rejected_profile)
+
+        let direct_hdrs: Map<str, str> = Map.new<str, str>()
+        direct_hdrs.insert(hdr.clone(), probe_val.clone())
+        let direct_cfg = HttpAdapterConfig {
+            name: "sec-direct", kind: .Gemini, endpoint: "https://gem.example.test",
+            extra_headers: direct_hdrs,
+        }
+        let rejected_direct: bool = try {
+            HttpAdapterConfig.validate(direct_cfg)?
+            false
+        } catch {
+            AdapterError.CredentialHeaderForbidden { .. } => true,
+            _ => false,
+        }
+        assert(rejected_direct)
+    }
+}
+
+test "config validation enforces max_redirects=0, finite timeouts, and HTTP kinds" {
+    let redir = adapter_redirect_config()
+    assert(redir.max_redirects == 0u32)
+    assert(redir.strip_sensitive_cross_origin)
+    assert(!redir.allow_https_downgrade)
+
+    let acp_profile = sample_profile("acp", .AcpStdio, "")
+    let acp_rejected: bool = try { let _ = HttpAdapterConfig.from_profile(acp_profile)?; false } catch { AdapterError.InvalidConfig { .. } => true, _ => false }
+    assert(acp_rejected)
+
+    let base = HttpAdapterConfig.from_profile(sample_profile("oai", .OpenAiCompat, "https://oai.example.test"))?
+    assert(base.max_redirects == 0u32)
+    let bad_redir = base.clone(); bad_redir.max_redirects = 1u32
+    assert(try { HttpAdapterConfig.validate(bad_redir)?; false } catch { AdapterError.InvalidConfig { .. } => true, _ => false })
+    let bad_connect = base.clone(); bad_connect.connect_timeout_ms = 0u64
+    assert(try { HttpAdapterConfig.validate(bad_connect)?; false } catch { AdapterError.InvalidConfig { .. } => true, _ => false })
+    let bad_ttft = base.clone(); bad_ttft.first_token_timeout_ms = 0u64
+    assert(try { HttpAdapterConfig.validate(bad_ttft)?; false } catch { AdapterError.InvalidConfig { .. } => true, _ => false })
+    let bad_req = base.clone(); bad_req.request_timeout_ms = 0u64
+    assert(try { HttpAdapterConfig.validate(bad_req)?; false } catch { AdapterError.InvalidConfig { .. } => true, _ => false })
+    let bad_idle = base.clone(); bad_idle.idle_timeout_ms = 0u64
+    assert(try { HttpAdapterConfig.validate(bad_idle)?; false } catch { AdapterError.InvalidConfig { .. } => true, _ => false })
+    let bad_crlf = base.clone(); bad_crlf.extra_headers.insert("x-test", "a\r\nb")
+    assert(try { HttpAdapterConfig.validate(bad_crlf)?; false } catch { AdapterError.InvalidConfig { .. } => true, _ => false })
+}
+
+test "URL resolution and request builders configure all five HTTP providers" {
+    let ant = HttpAdapterConfig.from_profile(sample_profile("ant", .Anthropic, "https://ant.example.test/"))?
+    assert(resolve_target_url(ant, "claude-x", false) == "https://ant.example.test/v1/messages")
+    let gem = HttpAdapterConfig.from_profile(sample_profile("gem", .Gemini, "https://gem.example.test/v1beta"))?
+    assert(resolve_target_url(gem, "gem-pro", false) == "https://gem.example.test/v1beta/models/gem-pro:generateContent")
+    assert(resolve_target_url(gem, "gem-pro", true) == "https://gem.example.test/v1beta/models/gem-pro:streamGenerateContent?alt=sse")
+    let oai = HttpAdapterConfig.from_profile(sample_profile("oai", .OpenAiCompat, "https://oai.example.test/v1"))?
+    assert(resolve_target_url(oai, "gpt-x", true) == "https://oai.example.test/v1/chat/completions")
+    let mat = HttpAdapterConfig.from_profile(sample_profile("matilda", .MatildaAu, "https://matilda.example.test"))?
+    assert(resolve_target_url(mat, "mat-1", true) == "https://matilda.example.test/v1/chat/completions")
+    let oll = HttpAdapterConfig.from_profile(sample_profile("ollama", .Ollama, "http://127.0.0.1:11434"))?
+    assert(resolve_target_url(oll, "llama", true) == "http://127.0.0.1:11434/api/chat")
+
+    let sample_cred_val: str = synth_val("authprobe", "1122delta")
+    let cred_opt: Option<bloodpool.model.SecretCredential> = .Some(bloodpool.model.SecretCredential.from_str("gem", sample_cred_val))
+    defer { if move cred_opt is .Some(c) { bloodpool.model.SecretCredential.wipe(move c) } }
+    let gem_req = build_http_request(gem, sample_req("r-1", "gem-pro", true), cred_opt)?
+    assert(!gem_req.url.contains(sample_cred_val))
+    assert(gem_req.headers.get("x-goog-api-key") == .Some(sample_cred_val))
+    assert(gem_req.headers.get("accept") == .Some("text/event-stream"))
+    assert(gem_req.timeout.total_ms == 15_000u64)
+
+    let ant_val: str = synth_val("antprobe", "3344eps")
+    let ant_cred_opt: Option<bloodpool.model.SecretCredential> = .Some(bloodpool.model.SecretCredential.from_str("ant", ant_val))
+    defer { if move ant_cred_opt is .Some(c) { bloodpool.model.SecretCredential.wipe(move c) } }
+    let ant_req = build_http_request(ant, sample_req("r-2", "claude-x", false), ant_cred_opt)?
+    assert(ant_req.headers.get("x-api-key") == .Some(ant_val))
+    assert(ant_req.headers.get("anthropic-version") == .Some(ANTHROPIC_API_VERSION))
+}
+
+test "streaming SSE normalises Anthropic, Gemini, OpenAI, Matilda AU, and Ollama usage and cached_tokens" {
+    let ant_sse: str =
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ant_1\",\"model\":\"claude-s\",\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":40,\"cache_creation_input_tokens\":5,\"output_tokens\":1}}}\n\n"
+    ant_sse.push("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"G'day \"}}\n\n")
+    ant_sse.push("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"mate\"}}\n\n")
+    ant_sse.push("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":12}}\n\n")
+    ant_sse.push("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+    ant_sse.push("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ant_1\",\"model\":\"claude-s\",\"usage\":{\"input_tokens\":999,\"output_tokens\":999}}}\n\n")
+
+    let gem_sse: str =
+        "data: {\"responseId\":\"gem_1\",\"modelVersion\":\"gemini-2\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi \"}]}}],\"usageMetadata\":{\"promptTokenCount\":50,\"candidatesTokenCount\":5,\"cachedContentTokenCount\":30,\"thoughtsTokenCount\":7}}\n\n"
+    gem_sse.push("data: {\"responseId\":\"gem_1\",\"modelVersion\":\"gemini-2\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"AU\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":50,\"candidatesTokenCount\":14,\"cachedContentTokenCount\":30,\"thoughtsTokenCount\":9}}\n\n")
+
+    let oai_sse: str =
+        "data: {\"id\":\"chatcmpl_1\",\"model\":\"oai-m\",\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n"
+    oai_sse.push("data: {\"id\":\"chatcmpl_1\",\"model\":\"oai-m\",\"choices\":[{\"delta\":{\"content\":\" world\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":80,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":60},\"completion_tokens_details\":{\"reasoning_tokens\":4}}}\n\n")
+    oai_sse.push("data: [DONE]\n\n")
+    oai_sse.push("data: {\"id\":\"chatcmpl_1\",\"model\":\"oai-m\",\"choices\":[{\"delta\":{\"content\":\" DUP\"}}],\"usage\":{\"prompt_tokens\":500,\"completion_tokens\":500}}\n\n")
+
+    let mat_sse: str =
+        "data: {\"id\":\"mat_9\",\"model\":\"matilda-au-1\",\"choices\":[{\"delta\":{\"content\":\"Sovereign\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":10,\"prompt_tokens_details\":{\"cached_tokens\":25}}}\n\n"
+    mat_sse.push("data: [DONE]\n\n")
+
+    let oll_ndjson: str =
+        "{\"id\":\"oll_7\",\"model\":\"qwen-local\",\"message\":{\"content\":\"Local \"},\"done\":false}\n"
+    oll_ndjson.push("{\"id\":\"oll_7\",\"model\":\"qwen-local\",\"message\":{\"content\":\"ok\"},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":32,\"eval_count\":8,\"prompt_eval_cached_count\":16}\n")
+    oll_ndjson.push("{\"id\":\"oll_7\",\"model\":\"qwen-local\",\"message\":{\"content\":\"DUP\"},\"done\":true,\"prompt_eval_count\":999,\"eval_count\":999}\n")
+
+    let stub_cfg = http.ClientStubConfig.empty()
+        .with_route(sse_stub_route("/v1/messages", ant_sse))
+        .with_route(sse_stub_route("/v1beta/models/gem-2:streamGenerateContent", gem_sse))
+        .with_route(sse_stub_route("/v1/chat/completions", oai_sse))
+        .with_route(http.StubRoute.text(http.Method.Post, http.StubMatch.Exact { path: "/api/chat" }, 200u16, oll_ndjson))
+
+    let ant_cfg = HttpAdapterConfig.from_profile(sample_profile("ant", .Anthropic, "https://ant.example.test"))?
+    let gem_cfg = HttpAdapterConfig.from_profile(sample_profile("gem", .Gemini, "https://gem.example.test"))?
+    let oai_cfg = HttpAdapterConfig.from_profile(sample_profile("oai", .OpenAiCompat, "https://oai.example.test"))?
+    let mat_cfg = HttpAdapterConfig.from_profile(sample_profile("matilda", .MatildaAu, "https://matilda.example.test"))?
+    let oll_p = sample_profile("ollama", .Ollama, "http://127.0.0.1:11434"); oll_p.residency = .LocalOnly
+    let oll_cfg = HttpAdapterConfig.from_profile(oll_p)?
+
+    let dedup = ResponseIdDedup.new(16u64)
+    let (ant_out, gem_out, oai_out, oll_out) = provide { http.Client.Stub(stub_cfg) } {
+        let a = exec_no_cred(ant_cfg, sample_req("r-a", "claude-s", true), allow_policy("ant.example.test", .Au), mut dedup)?
+        let g = exec_no_cred(gem_cfg, sample_req("r-g", "gem-2", true), allow_policy("gem.example.test", .Au), mut dedup)?
+        let o = exec_no_cred(oai_cfg, sample_req("r-o", "oai-m", true), allow_policy("oai.example.test", .Au), mut dedup)?
+        let l = exec_no_cred(oll_cfg, sample_req("r-l", "qwen-local", true), allow_policy("127.0.0.1", .LocalOnly), mut dedup)?
+        (a, g, o, l)
+    }
+    assert(ant_out.response.provider_response_id == "msg_ant_1")
+    assert(ant_out.response.content == "G'day mate")
+    assert(ant_out.response.usage.input_tokens == 55u64)
+    assert(ant_out.response.usage.cached_tokens == 40u64)
+    assert(ant_out.response.usage.output_tokens == 12u64)
+    assert(ant_out.duplicate_stream_chunks == 1u64)
+    assert(!ant_out.duplicate_response_id)
+
+    assert(gem_out.response.provider_response_id == "gem_1")
+    assert(gem_out.response.content == "Hi AU")
+    assert(gem_out.response.usage.input_tokens == 50u64)
+    assert(gem_out.response.usage.cached_tokens == 30u64)
+    assert(gem_out.response.usage.output_tokens == 14u64)
+    assert(gem_out.response.usage.reasoning_tokens == 9u64)
+
+    assert(oai_out.response.provider_response_id == "chatcmpl_1")
+    assert(oai_out.response.content == "Hello world")
+    assert(oai_out.response.usage.input_tokens == 80u64)
+    assert(oai_out.response.usage.cached_tokens == 60u64)
+    assert(oai_out.response.usage.output_tokens == 20u64)
+    assert(oai_out.response.usage.reasoning_tokens == 4u64)
+    assert(oai_out.duplicate_stream_chunks == 1u64)
+
+    assert(oll_out.response.provider_response_id == "oll_7")
+    assert(oll_out.response.content == "Local ok")
+    assert(oll_out.response.usage.input_tokens == 32u64)
+    assert(oll_out.response.usage.output_tokens == 8u64)
+    assert(oll_out.response.usage.cached_tokens == 16u64)
+    assert(oll_out.duplicate_stream_chunks == 1u64)
+
+    let mat_stub = http.ClientStubConfig.empty().with_route(sse_stub_route("/v1/chat/completions", mat_sse))
+    let mat_out = provide { http.Client.Stub(mat_stub) } {
+        exec_no_cred(mat_cfg, sample_req("r-m", "matilda-au-1", true), allow_policy("matilda.example.test", .Au), mut dedup)?
+    }
+    assert(mat_out.response.provider_kind == .MatildaAu)
+    assert(mat_out.response.content == "Sovereign")
+    assert(mat_out.response.usage.cached_tokens == 25u64)
+    assert(dedup.len() == 5u64)
+}
+
+test "provider_response_id dedup detects duplicates and bounds memory" {
+    let dedup = ResponseIdDedup.new(2u64)
+    assert(dedup.check_and_record(""))
+    assert(dedup.len() == 0u64)
+    assert(dedup.check_and_record("resp-1"))
+    assert(!dedup.check_and_record("resp-1"))
+    assert(dedup.duplicates() == 1u64)
+    assert(dedup.check_and_record("resp-2"))
+    assert(dedup.check_and_record("resp-3"))
+    assert(dedup.len() == 2u64)
+    assert(!dedup.contains("resp-1"))
+    assert(dedup.contains("resp-2"))
+    assert(dedup.contains("resp-3"))
+
+    let cfg = HttpAdapterConfig.from_profile(sample_profile("oai", .OpenAiCompat, "https://oai.example.test"))?
+    let json_reply: str = "{\"id\":\"dup_id_1\",\"model\":\"m\",\"choices\":[{\"message\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":3}}}"
+    let stub = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Post, http.StubMatch.Exact { path: "/v1/chat/completions" }, 200u16, json_reply))
+    let dedup2 = ResponseIdDedup.new(4u64)
+    let (first, second) = provide { http.Client.Stub(stub) } {
+        let a = exec_no_cred(cfg, sample_req("r1", "m", false), allow_policy("oai.example.test", .Au), mut dedup2)?
+        let b = exec_no_cred(cfg, sample_req("r2", "m", false), allow_policy("oai.example.test", .Au), mut dedup2)?
+        (a, b)
+    }
+    assert(!first.duplicate_response_id)
+    assert(second.duplicate_response_id)
+    assert(dedup2.duplicates() == 1u64)
+}
+
+test "redirects are strictly refused for both non-streaming and streaming calls" {
+    let hdrs = http.ClientHeaders.new()
+    hdrs.set("location", "https://evil.example.test/steal") catch { _ => () }
+    let stub = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(http.Method.Post, http.StubMatch.Exact { path: "/v1/chat/completions" }, 302u16, hdrs, []))
+    let cfg = HttpAdapterConfig.from_profile(sample_profile("oai", .OpenAiCompat, "https://oai.example.test"))?
+    let dedup = ResponseIdDedup.new(4u64)
+    let (ns_refused, st_refused, req_count) = provide { http.Client.Stub(stub) } {
+        let r1: bool = try {
+            let _ = exec_no_cred(cfg, sample_req("r1", "m", false), allow_policy("oai.example.test", .Au), mut dedup)?
+            false
+        } catch {
+            AdapterError.RedirectForbidden { .. } => true,
+            _ => false,
+        }
+        let r2: bool = try {
+            let _ = exec_no_cred(cfg, sample_req("r2", "m", true), allow_policy("oai.example.test", .Au), mut dedup)?
+            false
+        } catch {
+            AdapterError.RedirectForbidden { status: 302u16, .. } => true,
+            _ => false,
+        }
+        (r1, r2, http.ClientStubCtrl.request_count())
+    }
+    assert(ns_refused)
+    assert(st_refused)
+    assert(req_count == 2u64)
+}
+
+test "DLP egress blocks IMDS, unallowlisted hosts, and residency mismatches before HTTP send" {
+    let dedup = ResponseIdDedup.new(4u64)
+    let imds_cfg = HttpAdapterConfig.from_profile(sample_profile("imds", .OpenAiCompat, "http://169.254.169.254"))?
+    let bad_host_cfg = HttpAdapterConfig.from_profile(sample_profile("other", .OpenAiCompat, "https://unlisted.example.test"))?
+    let us_p = sample_profile("us-p", .OpenAiCompat, "https://oai.example.test"); us_p.residency = .Us
+    let us_cfg = HttpAdapterConfig.from_profile(us_p)?
+
+    let (imds_blocked, host_blocked, res_blocked, sent) = provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let b1: bool = try { let _ = exec_no_cred(imds_cfg, sample_req("r1", "m", false), allow_policy("169.254.169.254", .Any), mut dedup)?; false } catch { AdapterError.EgressDenied { .. } => true, _ => false }
+        let b2: bool = try { let _ = exec_no_cred(bad_host_cfg, sample_req("r2", "m", false), allow_policy("oai.example.test", .Au), mut dedup)?; false } catch { AdapterError.EgressDenied { .. } => true, _ => false }
+        let b3: bool = try { let _ = exec_no_cred(us_cfg, sample_req("r3", "m", false), allow_policy("oai.example.test", .Au), mut dedup)?; false } catch { AdapterError.EgressDenied { .. } => true, _ => false }
+        (b1, b2, b3, http.ClientStubCtrl.request_count())
+    }
+    assert(imds_blocked)
+    assert(host_blocked)
+    assert(res_blocked)
+    assert(sent == 0u64)
+}
+
+test "non-streaming JSON parses all providers and redacts error bodies on HTTP 429" {
+    let ant_cfg = HttpAdapterConfig.from_profile(sample_profile("ant", .Anthropic, "https://ant.example.test"))?
+    let ant_resp = parse_json_response(ant_cfg, "req-1", "{\"id\":\"a1\",\"model\":\"c\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":5,\"cache_read_input_tokens\":20,\"output_tokens\":3}}", 10u64, 40u64)?
+    assert(ant_resp.usage.input_tokens == 25u64)
+    assert(ant_resp.usage.cached_tokens == 20u64)
+    assert(ant_resp.ttft_ms == 10u64)
+
+    let gem_cfg = HttpAdapterConfig.from_profile(sample_profile("gem", .Gemini, "https://gem.example.test"))?
+    let gem_resp = parse_json_response(gem_cfg, "req-2", "{\"responseId\":\"g1\",\"modelVersion\":\"g\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hey\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":12,\"candidatesTokenCount\":4,\"cachedContentTokenCount\":6}}", 0u64, 20u64)?
+    assert(gem_resp.content == "hey")
+    assert(gem_resp.usage.cached_tokens == 6u64)
+
+    let oll_cfg = HttpAdapterConfig.from_profile(sample_profile("oll", .Ollama, "http://127.0.0.1:11434"))?
+    let oll_resp = parse_json_response(oll_cfg, "req-3", "{\"model\":\"llama\",\"message\":{\"content\":\"hi\"},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":9,\"eval_count\":3,\"prompt_eval_cached_count\":2}", 0u64, 15u64)?
+    assert(oll_resp.content == "hi")
+    assert(oll_resp.usage.cached_tokens == 2u64)
+
+    let hdrs = http.ClientHeaders.new()
+    hdrs.set("retry-after", "7") catch { _ => () }
+    let leaked_addr: str = "ops@example.com"
+    let stub = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(http.Method.Post, http.StubMatch.Exact { path: "/v1/messages" }, 429u16, hdrs, std.bytes.of_str("rate limited for ${leaked_addr}")))
+    let dedup = ResponseIdDedup.new(4u64)
+    let err_ok: bool = provide { http.Client.Stub(stub) } {
+        try {
+            let _ = exec_no_cred(ant_cfg, sample_req("r-429", "c", false), allow_policy("ant.example.test", .Au), mut dedup)?
+            false
+        } catch {
+            AdapterError.HttpStatus { status: 429u16, message, retry_after } =>
+                retry_after == .Some("7") && !message.contains(leaked_addr) && message.contains(bloodpool.model.REDACTED_VALUE),
+            _ => false,
+        }
+    }
+    assert(err_ok)
+}

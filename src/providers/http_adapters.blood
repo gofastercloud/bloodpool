@@ -1,0 +1,431 @@
+/// Direct HTTP/SSE adapters (`pkg/http`, `max_redirects=0`, finite timeouts) for
+/// Anthropic, Gemini, OpenAI-compatible, Matilda Code (AU), and local Ollama.
+/// Normalises streaming token usage, `provider_response_id` dedup, and explicit `cached_tokens`.
+namespace bloodpool.providers
+
+pub const DEFAULT_MAX_RESPONSE_BYTES: u64 = 4_194_304u64; pub const DEFAULT_MAX_DEDUP_IDS: u64 = 4_096u64
+pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 5_000u64; pub const DEFAULT_FIRST_TOKEN_TIMEOUT_MS: u64 = 30_000u64
+pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 120_000u64; pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 30_000u64
+pub const ANTHROPIC_API_VERSION: str = "2023-06-01"; priv const ERROR_BODY_SNIPPET_MAX: u64 = 256u64
+
+/// Errors raised by HTTP/SSE adapter validation, egress policy, transport, or decoding.
+@derive(Eq, Show)
+pub enum AdapterError {
+    InvalidConfig { message: str }, CredentialHeaderForbidden { provider: str, header: str },
+    RedirectForbidden { status: u16, url: str }, EgressDenied { message: str },
+    HttpStatus { status: u16, message: str, retry_after: Option<str> }, Transport { message: str },
+    Timeout { phase: str }, SseParse { message: str }, ProtocolDecode { message: str }, ResponseTooLarge { limit: u64 },
+}
+
+/// Configuration for a direct HTTP/SSE provider adapter.
+/// Deliberately does NOT derive `Show`: custom `impl std.Show` redacts every value in
+/// `extra_headers` so sensitive header values can never leak into logs or error output.
+pub struct HttpAdapterConfig {
+    pub name: str, pub kind: bloodpool.model.ProviderKind, pub endpoint: str, pub model: str = "",
+    pub extra_headers: Map<str, str>, pub residency: bloodpool.model.DataResidency = .Any,
+    pub zero_retention: bool = false, pub no_training: bool = false,
+    pub connect_timeout_ms: u64 = DEFAULT_CONNECT_TIMEOUT_MS, pub first_token_timeout_ms: u64 = DEFAULT_FIRST_TOKEN_TIMEOUT_MS,
+    pub request_timeout_ms: u64 = DEFAULT_REQUEST_TIMEOUT_MS, pub idle_timeout_ms: u64 = DEFAULT_IDLE_TIMEOUT_MS,
+    pub max_redirects: u32 = 0u32, pub max_response_bytes: u64 = DEFAULT_MAX_RESPONSE_BYTES,
+}
+
+impl std.Show for HttpAdapterConfig {
+    fn show(c: HttpAdapterConfig, mut s: str) {
+        s.push("HttpAdapterConfig { name: "); std.Show.show(c.name, mut s)
+        s.push(", kind: ${c.kind}, endpoint: "); std.Show.show(c.endpoint, mut s)
+        s.push(", model: "); std.Show.show(c.model, mut s); s.push(", extra_headers: {")
+        let ks = c.extra_headers.keys_view()
+        for i in 0u64..ks.len() { if i > 0u64 { s.push(", ") }; std.Show.show(ks[i], mut s); s.push(": ${bloodpool.model.REDACTED_VALUE}") }
+        s.push("}, residency: ${c.residency}, zero_retention: ${c.zero_retention}, no_training: ${c.no_training}")
+        s.push(", connect_timeout_ms: ${c.connect_timeout_ms}, first_token_timeout_ms: ${c.first_token_timeout_ms}")
+        s.push(", request_timeout_ms: ${c.request_timeout_ms}, idle_timeout_ms: ${c.idle_timeout_ms}")
+        s.push(", max_redirects: ${c.max_redirects}, max_response_bytes: ${c.max_response_bytes} }")
+    }
+}
+
+/// Hardened redirect policy disabling automatic redirects (`max_redirects: 0`).
+pub fn adapter_redirect_config() -> http.RedirectConfig { http.RedirectConfig { max_redirects: 0u32, strip_sensitive_cross_origin: true, allow_https_downgrade: false } }
+/// Returns finite `http.ClientTimeout` ceilings derived from `cfg`.
+pub fn HttpAdapterConfig.timeout(cfg: HttpAdapterConfig) -> http.ClientTimeout { http.ClientTimeout { connect_ms: cfg.connect_timeout_ms, headers_ms: cfg.first_token_timeout_ms, total_ms: cfg.request_timeout_ms, idle_ms: cfg.idle_timeout_ms } }
+priv fn has_crlf(s: str) -> bool { for i in 0u64..s.len() { let b: u8 = s.byte(i); if b == 10u8 || b == 13u8 { return true } }; false }
+
+priv fn validate_extra_headers(provider: str, headers: Map<str, str>) fails { AdapterError } {
+    let ks = headers.keys_view()
+    for i in 0u64..ks.len() {
+        let hdr_name = ks[i]
+        if hdr_name.trim().is_empty() || has_crlf(hdr_name) { fail .InvalidConfig { message: "provider '${provider}' has invalid header name" } }
+        if bloodpool.model.is_credential_header_name(hdr_name) { fail .CredentialHeaderForbidden { provider: provider.clone(), header: hdr_name.clone() } }
+        if headers.get_view(hdr_name) is .Some(hdr_val) && has_crlf(hdr_val) { fail .InvalidConfig { message: "provider '${provider}' header '${hdr_name}' contains CR/LF" } }
+    }
+}
+
+/// Validates adapter configuration, enforcing `max_redirects == 0`, finite positive
+/// timeouts, non-empty endpoint, and no credential-bearing `extra_headers`.
+pub fn HttpAdapterConfig.validate(cfg: HttpAdapterConfig) fails { AdapterError } {
+    if cfg.name.trim().is_empty() { fail .InvalidConfig { message: "provider name must not be empty" } }
+    if !bloodpool.model.ProviderKind.is_http(cfg.kind) { fail .InvalidConfig { message: "provider '${cfg.name}' is not an HTTP provider" } }
+    if cfg.endpoint.trim().is_empty() { fail .InvalidConfig { message: "provider '${cfg.name}' requires an endpoint" } }
+    if cfg.max_redirects != 0u32 { fail .InvalidConfig { message: "max_redirects must be 0" } }
+    if cfg.connect_timeout_ms == 0u64 || cfg.first_token_timeout_ms == 0u64 || cfg.request_timeout_ms == 0u64 || cfg.idle_timeout_ms == 0u64 { fail .InvalidConfig { message: "timeouts must be finite and greater than zero" } }
+    if cfg.max_response_bytes == 0u64 { fail .InvalidConfig { message: "max_response_bytes must be greater than zero" } }
+    validate_extra_headers(cfg.name, cfg.extra_headers)?
+}
+
+/// Builds and validates an [[HttpAdapterConfig]] from a [[bloodpool.model.ProviderProfile]].
+/// Rejects credential-bearing header names case-insensitively.
+pub fn HttpAdapterConfig.from_profile(p: bloodpool.model.ProviderProfile) -> HttpAdapterConfig fails { AdapterError } {
+    validate_extra_headers(p.name, p.headers)?
+    let cfg = HttpAdapterConfig {
+        name: p.name.clone(), kind: p.kind, endpoint: p.endpoint.clone(), model: p.model.clone(), extra_headers: p.headers.clone(),
+        residency: p.residency, zero_retention: p.zero_retention, no_training: p.no_training, connect_timeout_ms: p.timeouts.connect_ms,
+        first_token_timeout_ms: p.timeouts.first_token_ms, request_timeout_ms: p.timeouts.request_ms, idle_timeout_ms: p.timeouts.first_token_ms,
+        max_redirects: 0u32, max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+    }
+    HttpAdapterConfig.validate(cfg)?; cfg
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let trimmed: str = s.trim(); let end: u64 = trimmed.len()
+    while end > 0u64 && trimmed.byte(end - 1u64) == 47u8 { end = end - 1u64 }
+    let out = std.bytes.Bytes.with_capacity(end)
+    for i in 0u64..end { out.push_byte(trimmed.byte(i)) }
+    out.to_str() catch { _ => trimmed }
+}
+
+/// Resolves the provider-specific HTTP endpoint URL for chat or streaming requests.
+pub fn resolve_target_url(cfg: HttpAdapterConfig, model: str, stream: bool) -> str {
+    let base: str = trim_trailing_slashes(cfg.endpoint)
+    let m: str = if model.trim().is_empty() { cfg.model } else { model }
+    match cfg.kind {
+        .Anthropic => if base.ends_with("/v1/messages") { base } else if base.ends_with("/v1") { "${base}/messages" } else { "${base}/v1/messages" },
+        .Gemini => { let suf: str = if stream { ":streamGenerateContent?alt=sse" } else { ":generateContent" }; if base.ends_with("/v1beta") { "${base}/models/${m}${suf}" } else { "${base}/v1beta/models/${m}${suf}" } },
+        .OpenAiCompat | .MatildaAu => if base.ends_with("/chat/completions") { base } else if base.ends_with("/v1") { "${base}/chat/completions" } else { "${base}/v1/chat/completions" },
+        .Ollama => if base.ends_with("/api/chat") { base } else { "${base}/api/chat" },
+        .AcpStdio => "",
+    }
+}
+
+priv fn role_wire(r: bloodpool.model.Role, gemini: bool) -> str { match r { .System => "system", .User => "user", .Assistant => if gemini { "model" } else { "assistant" }, .Tool => "tool" } }
+priv fn collect_system_prompt(req: bloodpool.model.ChatRequest) -> Option<str> {
+    if req.system_prompt is .Some(sp) { return .Some(sp.clone()) }
+    for m in req.messages { if m.role == .System { return .Some(m.content.clone()) } }
+    .None
+}
+priv fn encode_messages(req: bloodpool.model.ChatRequest, include_system: bool, gemini: bool) -> str {
+    let out: str = "["; let first: bool = true
+    if !gemini && include_system && req.system_prompt is .Some(sp) { out.push("{\"role\":\"system\",\"content\":${std.json.encode<str>(sp)}}"); first = false }
+    for m in req.messages {
+        if !include_system && m.role == .System { continue }
+        if !first { out.push(",") }
+        let c: str = std.json.encode<str>(m.content)
+        out.push(if gemini { "{\"role\":\"${role_wire(m.role, true)}\",\"parts\":[{\"text\":${c}}]}" } else { "{\"role\":\"${role_wire(m.role, false)}\",\"content\":${c}}" })
+        first = false
+    }
+    out.push("]"); out
+}
+
+priv fn push_opt_limits(mut out: str, req: bloodpool.model.ChatRequest, wrapper: str, tok_key: str) {
+    let has_mt: bool = req.max_tokens.is_some(); let has_t: bool = req.temperature.is_some()
+    if !has_mt && !has_t { return }
+    if !wrapper.is_empty() { out.push(",\"${wrapper}\":{") }
+    let need_comma: bool = wrapper.is_empty()
+    if req.max_tokens is .Some(mt) { out.push("${if need_comma { "," } else { "" }}\"${tok_key}\":${mt}"); need_comma = true }
+    if req.temperature is .Some(t) { out.push("${if need_comma { "," } else { "" }}\"temperature\":${t}") }
+    if !wrapper.is_empty() { out.push("}") }
+}
+
+/// Encodes a generic [[bloodpool.model.ChatRequest]] into the target provider's JSON wire format.
+pub fn encode_request_body(cfg: HttpAdapterConfig, req: bloodpool.model.ChatRequest) -> str {
+    let mj: str = std.json.encode<str>(if req.model.trim().is_empty() { cfg.model } else { req.model })
+    match cfg.kind {
+        .Gemini => {
+            let out: str = "{\"contents\":${encode_messages(req, false, true)}"
+            if collect_system_prompt(req) is .Some(sp) { out.push(",\"systemInstruction\":{\"parts\":[{\"text\":${std.json.encode<str>(sp)}}]}") }
+            push_opt_limits(mut out, req, "generationConfig", "maxOutputTokens"); out.push("}"); out
+        },
+        .Anthropic => {
+            let out: str = "{\"model\":${mj},\"stream\":${req.stream},\"max_tokens\":${req.max_tokens ?? 1024u64}"
+            if collect_system_prompt(req) is .Some(sp) { out.push(",\"system\":${std.json.encode<str>(sp)}") }
+            out.push(",\"messages\":${encode_messages(req, false, false)}")
+            if req.temperature is .Some(t) { out.push(",\"temperature\":${t}") }; out.push("}"); out
+        },
+        .OpenAiCompat | .MatildaAu => {
+            let out: str = "{\"model\":${mj},\"stream\":${req.stream},\"messages\":${encode_messages(req, true, false)}"
+            if req.stream { out.push(",\"stream_options\":{\"include_usage\":true}") }
+            push_opt_limits(mut out, req, "", "max_tokens"); out.push("}"); out
+        },
+        .Ollama => {
+            let out: str = "{\"model\":${mj},\"stream\":${req.stream},\"messages\":${encode_messages(req, true, false)}"
+            push_opt_limits(mut out, req, "options", "num_predict"); out.push("}"); out
+        },
+        .AcpStdio => "{}",
+    }
+}
+
+priv fn apply_auth_header(move http_req: http.ClientRequest, kind: bloodpool.model.ProviderKind, cred: Option<bloodpool.model.SecretCredential>) -> http.ClientRequest fails { AdapterError } {
+    if kind == .Anthropic { http_req = http_req.with_header("anthropic-version", ANTHROPIC_API_VERSION) catch { e => fail .InvalidConfig { message: std.text.show(e) } } }
+    let .Some(c) = cred else { return http_req }
+    let hdr_val: str = bloodpool.model.SecretCredential.with_bytes<str>(c, { bs => std.text.from_utf8_slice(bs) catch { _ => "" } })
+    if hdr_val.is_empty() { std.text.zeroize(mut hdr_val); fail .InvalidConfig { message: "credential bytes must be non-empty valid UTF-8" } }
+    let res: Result<http.ClientRequest, http.InvalidHeader> = match kind {
+        .Anthropic => try { http_req.with_header("x-api-key", hdr_val)? }, .Gemini => try { http_req.with_header("x-goog-api-key", hdr_val)? },
+        .OpenAiCompat | .MatildaAu | .Ollama => try { http_req.with_bearer(hdr_val)? }, .AcpStdio => .Ok(http_req),
+    }
+    std.text.zeroize(mut hdr_val)
+    match move res { .Ok(r) => r, .Err(e) => fail .InvalidConfig { message: std.text.show(e) } }
+}
+
+/// Builds a hardened `http.ClientRequest` with finite timeouts, body limits, non-credential
+/// headers, and provider-specific credential custody.
+pub fn build_http_request(cfg: HttpAdapterConfig, req: bloodpool.model.ChatRequest, cred: Option<bloodpool.model.SecretCredential>) -> http.ClientRequest fails { AdapterError } {
+    HttpAdapterConfig.validate(cfg)?
+    let accept: str = if !req.stream { "application/json" } else if cfg.kind == .Ollama { "application/x-ndjson" } else { "text/event-stream" }
+    let http_req: http.ClientRequest = http.ClientRequest.post(resolve_target_url(cfg, req.model, req.stream))
+        .with_json_body(encode_request_body(cfg, req)).with_timeout(HttpAdapterConfig.timeout(cfg)).with_max_response_bytes(cfg.max_response_bytes)
+    http_req = http_req.with_header("Accept", accept) catch { e => fail .InvalidConfig { message: std.text.show(e) } }
+    let ks = cfg.extra_headers.keys_view()
+    for i in 0u64..ks.len() { let k = ks[i]; if cfg.extra_headers.get_view(k) is .Some(v) { http_req = http_req.with_header(k, v) catch { e => fail .InvalidConfig { message: std.text.show(e) } } } }
+    apply_auth_header(move http_req, cfg.kind, cred)?
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 { if a >= b { a } else { b } }
+
+/// Monotonically merges token usage counters so cumulative or repeated frames never double-count.
+pub fn merge_token_usage(cur: bloodpool.model.TokenUsage, next: bloodpool.model.TokenUsage) -> bloodpool.model.TokenUsage { bloodpool.model.TokenUsage { input_tokens: max_u64(cur.input_tokens, next.input_tokens), output_tokens: max_u64(cur.output_tokens, next.output_tokens), cached_tokens: max_u64(cur.cached_tokens, next.cached_tokens), reasoning_tokens: max_u64(cur.reasoning_tokens, next.reasoning_tokens) } }
+/// Bounded deterministic deduplicator for `provider_response_id` values.
+pub struct ResponseIdDedup { priv max_entries: u64, priv seen: Set<str>, priv order: Vec<str>, priv duplicate_count: u64 }
+pub fn ResponseIdDedup.new(max_entries: u64) -> ResponseIdDedup { ResponseIdDedup { max_entries: if max_entries == 0u64 { DEFAULT_MAX_DEDUP_IDS } else { max_entries }, seen: Set.new<str>(), order: Vec.new<str>(), duplicate_count: 0u64 } }
+pub fn ResponseIdDedup.check_and_record(mut d: ResponseIdDedup, response_id: str) -> bool {
+    if response_id.is_empty() { return true }
+    if d.seen.contains(response_id) { d.duplicate_count = d.duplicate_count + 1u64; return false }
+    if d.order.len() >= d.max_entries && !d.order.is_empty() {
+        let oldest: str = d.order[0].clone(); let next_order: Vec<str> = Vec.new<str>()
+        for i in 1u64..d.order.len() { next_order.push(d.order[i].clone()) }
+        d.order = move next_order; let _ = d.seen.remove(oldest)
+    }
+    let _ = d.seen.insert(response_id.clone()); d.order.push(response_id.clone()); true
+}
+pub fn ResponseIdDedup.contains(d: ResponseIdDedup, response_id: str) -> bool { d.seen.contains(response_id) }
+pub fn ResponseIdDedup.len(d: ResponseIdDedup) -> u64 { d.seen.len() }
+pub fn ResponseIdDedup.duplicates(d: ResponseIdDedup) -> u64 { d.duplicate_count }
+
+priv fn j_raw(raw: str, k: str) -> Option<str> { try { .Some(std.text.from_utf8_slice(std.json.Cursor.new(raw).field(k)?.raw()?)?) } catch { _ => .None } }
+priv fn j_bool(raw: str, k: str) -> Option<bool> { try { .Some(std.json.Cursor.new(raw).field(k)?.as_bool()?) } catch { _ => .None } }
+priv fn j_elem_raw(raw: str, idx: u64) -> Option<str> { try { .Some(std.text.from_utf8_slice(std.json.Cursor.new(raw).index(idx)?.raw()?)?) } catch { _ => .None } }
+
+priv fn map_finish_reason(raw: str) -> bloodpool.model.FinishReason {
+    match raw { "length" | "max_tokens" | "MAX_TOKENS" => .Length, "tool_calls" | "tool_use" | "function_call" => .ToolCalls, "content_filter" | "SAFETY" | "RECITATION" | "BLOCKLIST" => .ContentFilter, "cancelled" | "canceled" => .Cancelled, _ => .Stop }
+}
+priv fn parse_anthropic_usage(u_raw: str) -> bloodpool.model.TokenUsage {
+    let c_read: u64 = cursor_u64_field(u_raw, "cache_read_input_tokens") ?? 0u64
+    let input_total: u64 = (cursor_u64_field(u_raw, "input_tokens") ?? 0u64) + c_read + (cursor_u64_field(u_raw, "cache_creation_input_tokens") ?? 0u64)
+    bloodpool.model.TokenUsage { input_tokens: input_total, output_tokens: cursor_u64_field(u_raw, "output_tokens") ?? 0u64, cached_tokens: c_read, reasoning_tokens: 0u64 }
+}
+priv fn parse_openai_usage(u_raw: str) -> bloodpool.model.TokenUsage {
+    let cached: u64 = match j_raw(u_raw, "prompt_tokens_details") { .Some(det) => cursor_u64_field(det, "cached_tokens") ?? 0u64, .None => cursor_u64_field(u_raw, "cached_tokens") ?? 0u64 }
+    let reason: u64 = match j_raw(u_raw, "completion_tokens_details") { .Some(det) => cursor_u64_field(det, "reasoning_tokens") ?? 0u64, .None => 0u64 }
+    bloodpool.model.TokenUsage { input_tokens: cursor_u64_field(u_raw, "prompt_tokens") ?? 0u64, output_tokens: cursor_u64_field(u_raw, "completion_tokens") ?? 0u64, cached_tokens: cached, reasoning_tokens: reason }
+}
+priv fn parse_gemini_usage(u_raw: str) -> bloodpool.model.TokenUsage { bloodpool.model.TokenUsage { input_tokens: cursor_u64_field(u_raw, "promptTokenCount") ?? 0u64, output_tokens: cursor_u64_field(u_raw, "candidatesTokenCount") ?? 0u64, cached_tokens: cursor_u64_field(u_raw, "cachedContentTokenCount") ?? 0u64, reasoning_tokens: cursor_u64_field(u_raw, "thoughtsTokenCount") ?? 0u64 } }
+priv fn parse_ollama_usage(raw: str) -> bloodpool.model.TokenUsage { bloodpool.model.TokenUsage { input_tokens: cursor_u64_field(raw, "prompt_eval_count") ?? 0u64, output_tokens: cursor_u64_field(raw, "eval_count") ?? 0u64, cached_tokens: cursor_u64_field(raw, "prompt_eval_cached_count") ?? (cursor_u64_field(raw, "cached_tokens") ?? 0u64), reasoning_tokens: 0u64 } }
+
+/// Stateful normaliser converting SSE/NDJSON provider events into generic [[bloodpool.model.StreamEvent]]s
+/// and a final [[bloodpool.model.ChatResponse]], with `provider_response_id` dedup and explicit `cached_tokens`.
+pub struct StreamNormaliser {
+    pub kind: bloodpool.model.ProviderKind, pub provider: str, pub model: str, pub response_id: str,
+    pub content: str, pub tool_calls: Vec<bloodpool.model.ToolCall>, pub finish_reason: bloodpool.model.FinishReason,
+    pub usage: bloodpool.model.TokenUsage, pub started: bool, pub done: bool, pub duplicate_chunks: u64, priv completed_ids: Set<str>,
+}
+pub fn StreamNormaliser.new(kind: bloodpool.model.ProviderKind, provider: str, model: str) -> StreamNormaliser {
+    StreamNormaliser { kind, provider: provider.clone(), model: model.clone(), response_id: "", content: "", tool_calls: Vec.new<bloodpool.model.ToolCall>(), finish_reason: .Stop, usage: bloodpool.model.TokenUsage.zero(), started: false, done: false, duplicate_chunks: 0u64, completed_ids: Set.new<str>() }
+}
+priv fn is_dup_completed(mut n: StreamNormaliser, id: str) -> bool {
+    if n.done && !id.is_empty() && n.completed_ids.contains(id) { n.duplicate_chunks = n.duplicate_chunks + 1u64; return true }
+    false
+}
+priv fn record_start(mut n: StreamNormaliser, id: str, mdl: str, mut evs: Vec<bloodpool.model.StreamEvent>) -> bool {
+    if !id.is_empty() && n.completed_ids.contains(id) { n.duplicate_chunks = n.duplicate_chunks + 1u64; return false }
+    if !mdl.is_empty() { n.model = mdl.clone() }
+    if !id.is_empty() && n.response_id.is_empty() { n.response_id = id.clone() }
+    if !n.started { n.started = true; evs.push(.Start { provider: n.provider.clone(), provider_response_id: n.response_id.clone(), model: n.model.clone() }) }
+    true
+}
+priv fn apply_usage(mut n: StreamNormaliser, next: bloodpool.model.TokenUsage, mut evs: Vec<bloodpool.model.StreamEvent>) {
+    n.usage = merge_token_usage(n.usage, next); evs.push(.Usage { usage: n.usage })
+}
+priv fn mark_done(mut n: StreamNormaliser, mut evs: Vec<bloodpool.model.StreamEvent>) {
+    if n.done { return }
+    n.done = true; if !n.response_id.is_empty() { let _ = n.completed_ids.insert(n.response_id.clone()) }
+    evs.push(.Done { finish_reason: n.finish_reason, usage: n.usage })
+}
+priv fn feed_anthropic_event(mut n: StreamNormaliser, data: str, mut evs: Vec<bloodpool.model.StreamEvent>) {
+    let ev_type: str = cursor_str_field(data, "type") ?? ""
+    if ev_type == "message_start" {
+        let msg_raw: str = j_raw(data, "message") ?? return
+        if !record_start(mut n, cursor_str_field(msg_raw, "id") ?? "", cursor_str_field(msg_raw, "model") ?? "", mut evs) { return }
+        if j_raw(msg_raw, "usage") is .Some(u) { apply_usage(mut n, parse_anthropic_usage(u), mut evs) }
+    } else if ev_type == "content_block_delta" {
+        let d_raw: str = j_raw(data, "delta") ?? return; let dt: str = cursor_str_field(d_raw, "type") ?? ""
+        if dt == "text_delta" { if cursor_str_field(d_raw, "text") is .Some(txt) && !txt.is_empty() { n.content.push(txt); evs.push(.TextDelta { text: txt }) } }
+        else if dt == "input_json_delta" { if cursor_str_field(d_raw, "partial_json") is .Some(pj) { evs.push(.ToolCallDelta { id: "", name: .None, arguments_delta: pj }) } }
+    } else if ev_type == "message_delta" {
+        if j_raw(data, "delta") is .Some(d) { if cursor_str_field(d, "stop_reason") is .Some(sr) { n.finish_reason = map_finish_reason(sr) } }
+        if j_raw(data, "usage") is .Some(u) { apply_usage(mut n, parse_anthropic_usage(u), mut evs) }
+    } else if ev_type == "message_stop" { mark_done(mut n, mut evs) }
+}
+priv fn feed_openai_event(mut n: StreamNormaliser, data: str, mut evs: Vec<bloodpool.model.StreamEvent>) {
+    if data.trim() == "[DONE]" { mark_done(mut n, mut evs); return }
+    let id: str = cursor_str_field(data, "id") ?? ""
+    if is_dup_completed(mut n, id) || !record_start(mut n, id, cursor_str_field(data, "model") ?? "", mut evs) { return }
+    if j_raw(data, "choices") is .Some(choices) && j_elem_raw(choices, 0u64) is .Some(c0) {
+        if j_raw(c0, "delta") is .Some(d) {
+            if cursor_str_field(d, "content") is .Some(txt) && !txt.is_empty() { n.content.push(txt); evs.push(.TextDelta { text: txt }) }
+            if j_raw(d, "tool_calls") is .Some(tcs) && j_elem_raw(tcs, 0u64) is .Some(tc0) {
+                let fn_raw: str = j_raw(tc0, "function") ?? "{}"
+                evs.push(.ToolCallDelta { id: cursor_str_field(tc0, "id") ?? "", name: cursor_str_field(fn_raw, "name"), arguments_delta: cursor_str_field(fn_raw, "arguments") ?? "" })
+            }
+        }
+        if cursor_str_field(c0, "finish_reason") is .Some(fr) { n.finish_reason = map_finish_reason(fr) }
+    }
+    if j_raw(data, "usage") is .Some(u) { apply_usage(mut n, parse_openai_usage(u), mut evs) }
+}
+priv fn feed_gemini_event(mut n: StreamNormaliser, data: str, mut evs: Vec<bloodpool.model.StreamEvent>) {
+    let id: str = cursor_str_field(data, "responseId") ?? ""
+    if is_dup_completed(mut n, id) || !record_start(mut n, id, cursor_str_field(data, "modelVersion") ?? "", mut evs) { return }
+    if j_raw(data, "candidates") is .Some(cands) && j_elem_raw(cands, 0u64) is .Some(c0) {
+        if j_raw(c0, "content") is .Some(content) && j_raw(content, "parts") is .Some(parts) {
+            let idx: u64 = 0u64
+            while j_elem_raw(parts, idx) is .Some(part) { if cursor_str_field(part, "text") is .Some(txt) && !txt.is_empty() { n.content.push(txt); evs.push(.TextDelta { text: txt }) }; idx = idx + 1u64 }
+        }
+        if cursor_str_field(c0, "finishReason") is .Some(fr) { n.finish_reason = map_finish_reason(fr) }
+    }
+    if j_raw(data, "usageMetadata") is .Some(u) { apply_usage(mut n, parse_gemini_usage(u), mut evs) }
+}
+
+/// Feeds a single raw SSE `data` payload into `n`, returning normalised stream events.
+pub fn StreamNormaliser.feed_sse_data(mut n: StreamNormaliser, data: str) -> Vec<bloodpool.model.StreamEvent> {
+    let evs: Vec<bloodpool.model.StreamEvent> = Vec.new<bloodpool.model.StreamEvent>()
+    match n.kind {
+        .Anthropic => feed_anthropic_event(mut n, data, mut evs), .Gemini => feed_gemini_event(mut n, data, mut evs),
+        .OpenAiCompat | .MatildaAu => feed_openai_event(mut n, data, mut evs), .Ollama => { return n.feed_ollama_line(data) }, .AcpStdio => (),
+    }
+    evs
+}
+/// Feeds a single Ollama NDJSON line into `n`, returning normalised stream events.
+pub fn StreamNormaliser.feed_ollama_line(mut n: StreamNormaliser, line: str) -> Vec<bloodpool.model.StreamEvent> {
+    let evs: Vec<bloodpool.model.StreamEvent> = Vec.new<bloodpool.model.StreamEvent>()
+    let trimmed: str = line.trim(); if trimmed.is_empty() { return evs }
+    let id: str = cursor_str_field(trimmed, "id") ?? (cursor_str_field(trimmed, "response_id") ?? "")
+    if is_dup_completed(mut n, id) || !record_start(mut n, id, cursor_str_field(trimmed, "model") ?? "", mut evs) { return evs }
+    if j_raw(trimmed, "message") is .Some(msg) { if cursor_str_field(msg, "content") is .Some(txt) && !txt.is_empty() { n.content.push(txt); evs.push(.TextDelta { text: txt }) } }
+    if j_bool(trimmed, "done") == .Some(true) {
+        if cursor_str_field(trimmed, "done_reason") is .Some(dr) { n.finish_reason = map_finish_reason(dr) }
+        apply_usage(mut n, parse_ollama_usage(trimmed), mut evs); mark_done(mut n, mut evs)
+    }
+    evs
+}
+/// Finalises the stream and builds a normalised [[bloodpool.model.ChatResponse]].
+pub fn StreamNormaliser.into_response(n: StreamNormaliser, request_id: str, ttft_ms: u64, duration_ms: u64) -> bloodpool.model.ChatResponse {
+    bloodpool.model.ChatResponse { request_id: request_id.clone(), provider: n.provider.clone(), provider_kind: n.kind, provider_response_id: n.response_id.clone(), model: n.model.clone(), content: n.content.clone(), tool_calls: n.tool_calls.clone(), finish_reason: n.finish_reason, usage: n.usage, ttft_ms, duration_ms }
+}
+/// Parses a complete SSE byte stream using `pkg/http`'s `http.SseParser`.
+pub fn parse_sse_bytes(cfg: HttpAdapterConfig, request_id: str, body: [u8]) -> (bloodpool.model.ChatResponse, Vec<bloodpool.model.StreamEvent>, u64) fails { AdapterError } {
+    let parser: http.SseParser = http.SseParser.new(); let norm: StreamNormaliser = StreamNormaliser.new(cfg.kind, cfg.name, cfg.model)
+    let all_events: Vec<bloodpool.model.StreamEvent> = Vec.new<bloodpool.model.StreamEvent>(); let at: u64 = 0u64
+    loop {
+        let .Some(ev) = (parser.step(body, mut at) catch { e => fail .SseParse { message: "malformed SSE frame at byte ${e.at}" } }) else { break }
+        for ne in norm.feed_sse_data(ev.data) { all_events.push(ne.clone()) }
+    }
+    let dups: u64 = norm.duplicate_chunks; (norm.into_response(request_id, 0u64, 0u64), all_events, dups)
+}
+/// Parses a complete Ollama NDJSON byte stream into a normalised response and events.
+pub fn parse_ndjson_bytes(cfg: HttpAdapterConfig, request_id: str, body: [u8]) -> (bloodpool.model.ChatResponse, Vec<bloodpool.model.StreamEvent>, u64) fails { AdapterError } {
+    let text: str = std.text.from_utf8_slice(body) catch { _ => fail .ProtocolDecode { message: "invalid UTF-8 in NDJSON stream" } }
+    let norm: StreamNormaliser = StreamNormaliser.new(cfg.kind, cfg.name, cfg.model)
+    let all_events: Vec<bloodpool.model.StreamEvent> = Vec.new<bloodpool.model.StreamEvent>(); let start: u64 = 0u64
+    for i in 0u64..text.len() {
+        if text.byte(i) == 10u8 {
+            let line: str = std.text.from_utf8_slice(body[start..i]) catch { _ => "" }
+            for ne in norm.feed_ollama_line(line) { all_events.push(ne.clone()) }; start = i + 1u64
+        }
+    }
+    if start < body.len() { for ne in norm.feed_ollama_line(std.text.from_utf8_slice(body[start..body.len()]) catch { _ => "" }) { all_events.push(ne.clone()) } }
+    let dups: u64 = norm.duplicate_chunks; (norm.into_response(request_id, 0u64, 0u64), all_events, dups)
+}
+priv fn parse_anthropic_json(mut norm: StreamNormaliser, raw: str, fallback_model: str) {
+    norm.response_id = cursor_str_field(raw, "id") ?? ""; norm.model = cursor_str_field(raw, "model") ?? fallback_model.clone()
+    if j_raw(raw, "content") is .Some(blocks) { let idx: u64 = 0u64; while j_elem_raw(blocks, idx) is .Some(b) { if cursor_str_field(b, "type") == .Some("text") { if cursor_str_field(b, "text") is .Some(t) { norm.content.push(t) } }; idx = idx + 1u64 } }
+    if cursor_str_field(raw, "stop_reason") is .Some(sr) { norm.finish_reason = map_finish_reason(sr) }
+    if j_raw(raw, "usage") is .Some(u) { norm.usage = parse_anthropic_usage(u) }
+}
+priv fn parse_openai_json(mut norm: StreamNormaliser, raw: str, fallback_model: str) {
+    norm.response_id = cursor_str_field(raw, "id") ?? ""; norm.model = cursor_str_field(raw, "model") ?? fallback_model.clone()
+    if j_raw(raw, "choices") is .Some(cs) && j_elem_raw(cs, 0u64) is .Some(c0) {
+        if j_raw(c0, "message") is .Some(m) { if cursor_str_field(m, "content") is .Some(t) { norm.content.push(t) } }
+        if cursor_str_field(c0, "finish_reason") is .Some(fr) { norm.finish_reason = map_finish_reason(fr) }
+    }
+    if j_raw(raw, "usage") is .Some(u) { norm.usage = parse_openai_usage(u) }
+}
+/// Parses a non-streaming JSON response body for any supported HTTP provider.
+pub fn parse_json_response(cfg: HttpAdapterConfig, request_id: str, raw: str, ttft_ms: u64, duration_ms: u64) -> bloodpool.model.ChatResponse fails { AdapterError } {
+    let norm: StreamNormaliser = StreamNormaliser.new(cfg.kind, cfg.name, cfg.model)
+    match cfg.kind {
+        .Anthropic => parse_anthropic_json(mut norm, raw, cfg.model),
+        .Gemini => { let evs = Vec.new<bloodpool.model.StreamEvent>(); feed_gemini_event(mut norm, raw, mut evs) },
+        .OpenAiCompat | .MatildaAu => parse_openai_json(mut norm, raw, cfg.model),
+        .Ollama => { let _ = norm.feed_ollama_line(raw) },
+        .AcpStdio => fail .InvalidConfig { message: "acp_stdio is not an HTTP provider" },
+    }
+    norm.into_response(request_id, ttft_ms, duration_ms)
+}
+
+/// Outcome returned by [[execute_chat]], including dedup status for the response ID.
+@derive(Eq, Show)
+pub struct AdapterOutcome { pub response: bloodpool.model.ChatResponse, pub events: Vec<bloodpool.model.StreamEvent>, pub duplicate_response_id: bool, pub duplicate_stream_chunks: u64 }
+
+priv fn redact_error_snippet(body: [u8]) -> str {
+    let take: u64 = if body.len() > ERROR_BODY_SNIPPET_MAX { ERROR_BODY_SNIPPET_MAX } else { body.len() }
+    bloodpool.security.redact_text(std.text.from_utf8_slice(body[0..take]) catch { _ => "" }).text
+}
+priv fn map_client_err(e: http.ClientError) -> AdapterError {
+    match e {
+        .Request { url, kind, .. } => match kind { .TooManyRedirects { .. } => .RedirectForbidden { status: 302u16, url: url.clone() }, .Timeout { phase } => .Timeout { phase: std.text.show(phase) }, other => .Transport { message: std.text.show(other) } },
+        .Response { status, headers, body, .. } => .HttpStatus { status, message: redact_error_snippet(body.view_of()), retry_after: headers.get("retry-after") },
+    }
+}
+priv fn read_opened_bytes(move handle: http.BodyHandle, max_bytes: u64) -> Vec<u8> needs { http.Client } fails { AdapterError } {
+    defer http.Client.close_body_quiet(move handle)
+    let out: Vec<u8> = Vec.new<u8>()
+    loop {
+        let chunk: http.ClientBodyChunk = http.Client.read_body(mut handle, http.CLIENT_READ_CHUNK_BYTES) catch { e => fail map_client_err(e) }
+        if out.len() + chunk.data.len() > max_bytes { fail .ResponseTooLarge { limit: max_bytes } }
+        out.push_bytes(chunk.data.view_of()); if chunk.done { break }
+    }
+    out
+}
+
+/// Executes a chat completion or SSE/NDJSON streaming request over `pkg/http`.
+/// Enforces Layer-1 DLP egress policy, `max_redirects=0`, finite timeouts, credential custody,
+/// and `provider_response_id` deduplication.
+pub fn execute_chat(
+    cfg: HttpAdapterConfig, req: bloodpool.model.ChatRequest, cred: Option<bloodpool.model.SecretCredential>,
+    policy: bloodpool.security.EgressPolicy, mut dedup: ResponseIdDedup,
+) -> AdapterOutcome needs { http.Client } fails { AdapterError } {
+    HttpAdapterConfig.validate(cfg)?
+    let target_url: str = resolve_target_url(cfg, req.model, req.stream)
+    bloodpool.security.validate_egress(policy, target_url, cred.is_some(), cfg.residency, cfg.zero_retention, cfg.no_training) catch { e => fail .EgressDenied { message: std.text.show(e) } }
+    let http_req: http.ClientRequest = build_http_request(cfg, req, cred)?
+    if !req.stream {
+        let resp: http.ClientResponse = http.execute_with_redirects(http_req, adapter_redirect_config()) catch { e => fail map_client_err(e) }
+        if http.is_redirect(resp.status) { fail .RedirectForbidden { status: resp.status, url: target_url } }
+        if !resp.is_ok() { fail .HttpStatus { status: resp.status, message: redact_error_snippet(resp.body.view_of()), retry_after: resp.header("retry-after") } }
+        let chat = parse_json_response(cfg, req.request_id, resp.text() catch { e => fail map_client_err(e) }, 0u64, 0u64)?
+        return AdapterOutcome { response: chat, events: Vec.new<bloodpool.model.StreamEvent>(), duplicate_response_id: !dedup.check_and_record(chat.provider_response_id), duplicate_stream_chunks: 0u64 }
+    }
+    let (status, headers, handle) = http.OpenedResponse.into_parts(move (http.Client.open(http_req) catch { e => fail map_client_err(e) }))
+    if http.is_redirect(status) { http.Client.close_body_quiet(move handle); fail .RedirectForbidden { status, url: target_url } }
+    if status < 200u16 || status >= 300u16 { let err_body = read_opened_bytes(move handle, ERROR_BODY_SNIPPET_MAX) catch { _ => Vec.new<u8>() }; fail .HttpStatus { status, message: redact_error_snippet(err_body.view_of()), retry_after: headers.get("retry-after") } }
+    let raw: Vec<u8> = read_opened_bytes(move handle, cfg.max_response_bytes)?
+    let (chat, events, dup_chunks) = if cfg.kind == .Ollama { parse_ndjson_bytes(cfg, req.request_id, raw.view_of())? } else { parse_sse_bytes(cfg, req.request_id, raw.view_of())? }
+    AdapterOutcome { response: chat, events, duplicate_response_id: !dedup.check_and_record(chat.provider_response_id), duplicate_stream_chunks: dup_chunks }
+}
