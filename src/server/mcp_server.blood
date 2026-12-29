@@ -1,0 +1,360 @@
+/// Consolidated stdio MCP server for BloodPool built on 1P `pkg/mcp`, `pkg/mcp.stdio`, and `pkg/jsonrpc`.
+/// Exposes `bloodpool_status`, `bloodpool_route`, `bloodpool_health`, and `bloodpool_drain`.
+///
+/// Ownership and state threading:
+/// Every method and helper that updates [[McpServer]] (`stats`, `next_req_id`, `initialized`,
+/// or the underlying `mcp.Session`) takes `move s: McpServer` and returns `McpServer` or
+/// `(McpServer, ...)`, matching `TelltaleEmitter` and `GatewayDaemon`. Callers can never
+/// silently lose state updates via value copy.
+namespace bloodpool.server
+
+pub const MCP_SERVER_NAME: str = "bloodpool"
+pub const MCP_SERVER_VERSION: str = "0.1.0"
+pub const MCP_TOOL_STATUS: str = "bloodpool_status"
+pub const MCP_TOOL_ROUTE: str = "bloodpool_route"
+pub const MCP_TOOL_HEALTH: str = "bloodpool_health"
+pub const MCP_TOOL_DRAIN: str = "bloodpool_drain"
+pub const DEFAULT_MCP_MAX_MESSAGE_BYTES: u64 = 1_048_576u64
+pub const DEFAULT_MCP_MAX_PROMPT_BYTES: u64 = 262_144u64
+pub const DEFAULT_MCP_MAX_PROVIDER_LEN: u64 = 64u64
+pub const DEFAULT_MCP_MAX_REASON_LEN: u64 = 256u64
+
+/// Backend error surfaced from [[McpBackend]] operations into MCP tool results.
+@derive(Eq, Show)
+pub struct McpBackendError { pub code: str, pub message: str }
+
+/// Result of dispatching a `bloodpool_route` request through [[McpBackend]].
+@derive(Eq, Show)
+pub struct McpRouteOutcome { pub response: bloodpool.model.ChatResponse, pub failover_count: u64 = 0u64 }
+
+/// Result of toggling provider drain state via `bloodpool_drain`.
+@derive(Eq, Show, std.Json)
+pub struct McpDrainOutcome {
+    pub provider: str, pub draining: bool,
+    pub previous_health: str, pub current_health: str, pub message: str = "",
+}
+
+/// Mockable service isolating gateway state, routing, and pool draining from the MCP protocol loop.
+pub service McpBackend {
+    fn status_json() -> str
+    fn health_json() -> (bool, str)
+    fn route(req: bloodpool.model.ChatRequest, preferred_provider: Option<str>) -> McpRouteOutcome fails { McpBackendError }
+    fn set_draining(provider: str, draining: bool, reason: str) -> McpDrainOutcome fails { McpBackendError }
+}
+
+/// Configuration for [[McpServer]].
+@derive(Eq, Show)
+pub struct McpServerConfig {
+    pub server_name: str = MCP_SERVER_NAME,
+    pub server_version: str = MCP_SERVER_VERSION,
+    pub max_message_bytes: u64 = DEFAULT_MCP_MAX_MESSAGE_BYTES,
+    pub max_prompt_bytes: u64 = DEFAULT_MCP_MAX_PROMPT_BYTES,
+    pub default_policy: bloodpool.model.ZdrPolicy = bloodpool.model.ZdrPolicy {
+        require_zero_retention: false, residency: .Any, allow_training: false, allow_fallback_cross_region: false,
+    },
+}
+
+/// Cumulative deterministic counters maintained inside [[McpServer]].
+@derive(Copy, Eq, Show, std.Json)
+pub struct McpStats {
+    pub messages_received: u64 = 0u64, pub parse_errors: u64 = 0u64,
+    pub tool_calls: u64 = 0u64, pub status_calls: u64 = 0u64,
+    pub health_calls: u64 = 0u64, pub route_calls: u64 = 0u64,
+    pub drain_calls: u64 = 0u64, pub tool_errors: u64 = 0u64,
+    pub unknown_tools: u64 = 0u64, pub cancelled_events: u64 = 0u64,
+    pub dlp_redactions: u64 = 0u64, pub outbound_frames: u64 = 0u64,
+}
+
+/// Validated arguments decoded for `bloodpool_route`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct McpRouteArgs {
+    pub model: str, pub prompt: str,
+    @std.Json(omit_empty: true) pub system: Option<str> = .None,
+    @std.Json(omit_empty: true) pub max_tokens: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub provider: Option<str> = .None,
+    @std.Json(omit_empty: true) pub residency: Option<str> = .None,
+    @std.Json(omit_empty: true) pub require_zero_retention: Option<bool> = .None,
+    @std.Json(omit_empty: true) pub client_id: Option<str> = .None,
+}
+
+/// Validated arguments decoded for `bloodpool_drain`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct McpDrainArgs {
+    pub provider: str,
+    @std.Json(omit_empty: true) pub draining: Option<bool> = .None,
+    @std.Json(omit_empty: true) pub reason: Option<str> = .None,
+}
+
+/// Stateful consolidated MCP server wrapping `mcp.Session` with explicit move/return state threading.
+pub struct McpServer {
+    pub config: McpServerConfig, priv session: mcp.Session,
+    pub stats: McpStats, pub next_req_id: u64, pub initialized: bool,
+}
+
+priv fn make_tool(name: str, desc: str, title: str, schema_json: str, read_only: bool, idempotent: bool, open_world: bool) -> mcp.Tool fails { mcp.Error } {
+    let schema = mcp.Schema.parse(schema_json)?
+    let ann = mcp.Tool.Annotations {
+        title: .Some(title.clone()), read_only_hint: .Some(read_only),
+        destructive_hint: .Some(false), idempotent_hint: .Some(idempotent), open_world_hint: .Some(open_world),
+    }
+    let tool = mcp.Tool.new(name.clone(), desc.clone(), move schema)
+    mcp.Tool.with_annotations(move tool, move ann)
+}
+
+/// Builds the validated [[mcp.Catalog]] containing all four consolidated BloodPool tools.
+pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let empty_schema = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
+    let route_schema = "{\"type\":\"object\",\"properties\":{\"model\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"system\":{\"type\":\"string\"},\"max_tokens\":{\"type\":\"integer\",\"minimum\":1},\"provider\":{\"type\":\"string\"},\"residency\":{\"type\":\"string\",\"enum\":[\"any\",\"au\",\"eu\",\"us\",\"local_only\"]},\"require_zero_retention\":{\"type\":\"boolean\"},\"client_id\":{\"type\":\"string\"}},\"required\":[\"model\",\"prompt\"],\"additionalProperties\":false}"
+    let drain_schema = "{\"type\":\"object\",\"properties\":{\"provider\":{\"type\":\"string\"},\"draining\":{\"type\":\"boolean\"},\"reason\":{\"type\":\"string\"}},\"required\":[\"provider\"],\"additionalProperties\":false}"
+    let tools: Vec<mcp.Tool> = [
+        make_tool(MCP_TOOL_STATUS, "Return BloodPool gateway status snapshot.", "BloodPool Status", empty_schema, true, true, false)?,
+        make_tool(MCP_TOOL_ROUTE, "Route a DLP-redacted inference request through BloodPool.", "BloodPool Route", route_schema, false, false, true)?,
+        make_tool(MCP_TOOL_HEALTH, "Return BloodPool provider and gateway health.", "BloodPool Health", empty_schema, true, true, false)?,
+        make_tool(MCP_TOOL_DRAIN, "Enable or disable draining for a named provider.", "BloodPool Drain", drain_schema, false, true, false)?,
+    ]
+    mcp.Catalog.new(mcp.Catalog.Spec { tools })?
+}
+
+/// Constructs a new [[McpServer]] with zeroed statistics and `next_req_id = 1`.
+pub fn McpServer.new(config: McpServerConfig = McpServerConfig {}) -> McpServer fails { mcp.Error } {
+    if config.max_message_bytes == 0u64 || config.max_prompt_bytes == 0u64 {
+        fail mcp.Error { kind: .InvalidConfig, message: "message and prompt byte limits must be >= 1" }
+    }
+    let catalog = build_mcp_catalog()?
+    let base_cfg = mcp.Session.Config.new(config.server_name.clone(), config.server_version.clone())
+    let s_cfg = mcp.Session.Config {
+        server: base_cfg.server,
+        instructions: .Some("Use bloodpool_status, bloodpool_health, bloodpool_route, and bloodpool_drain."),
+        max_message_bytes: config.max_message_bytes, max_in_flight: base_cfg.max_in_flight,
+        tool_changes: .Fixed, resource_changes: .Fixed, prompt_changes: .Fixed,
+        logging: .Disabled, cache: base_cfg.cache,
+    }
+    let session = mcp.Session.new(move s_cfg, move catalog)?
+    McpServer { config: config.clone(), session, stats: McpStats {}, next_req_id: 1u64, initialized: false }
+}
+
+/// Returns a snapshot copy of cumulative server statistics.
+pub fn McpServer.stats(s: McpServer) -> McpStats { s.stats }
+/// Returns the next sequential request ID counter assigned to `bloodpool_route`.
+pub fn McpServer.next_req_id(s: McpServer) -> u64 { s.next_req_id }
+/// Returns `true` after a handshake-era session receives `notifications/initialized`.
+pub fn McpServer.is_initialized(s: McpServer) -> bool { s.initialized }
+/// Returns the configured maximum inbound JSON-RPC message length in bytes.
+pub fn McpServer.max_message_bytes(s: McpServer) -> u64 { s.session.max_message_bytes() }
+/// Returns the current lifecycle phase name of the underlying `mcp.Session`.
+pub fn McpServer.phase_name(s: McpServer) -> str {
+    match s.session.phase() {
+        .Uninitialized => "uninitialized",
+        .Initializing { .. } => "initializing",
+        .Ready { .. } => "ready",
+    }
+}
+
+/// Validates a raw JSON-RPC 2.0 frame using 1P `pkg/jsonrpc`, rejecting batches and invalid envelopes.
+pub fn validate_jsonrpc_frame(raw: [u8]) -> Result<(), jsonrpc.RpcError> {
+    let inc = jsonrpc.parse_incoming_bytes(raw) catch {
+        e => return .Err(jsonrpc.RpcError { code: e.code, message: e.message, data: .None }),
+    }
+    match inc {
+        .Single { item } => match item { .Invalid { error, .. } => .Err(error), _ => .Ok(()) },
+        .Batch { .. } => .Err(jsonrpc.RpcError {
+            code: jsonrpc.ERR_INVALID_REQUEST,
+            message: "JSON-RPC batches are not supported by BloodPool MCP",
+            data: .None,
+        }),
+    }
+}
+
+priv fn has_ctrl_byte(s: str) -> bool {
+    let n: u64 = s.len()
+    std.bytes.find_byte2(s, 0u64, n, '\r', '\n') < n || std.bytes.find_byte2(s, 0u64, n, 0u8, 0u8) < n
+}
+
+priv fn normalise_json_obj(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { "{}" } else { trimmed.clone() }
+}
+
+priv fn encode_route_result(outcome: McpRouteOutcome, dlp_redactions: u64) -> str {
+    let r = outcome.response
+    let total_tok: u64 = bloodpool.model.TokenUsage.total(r.usage)
+    "{\"request_id\":${std.json.encode<str>(r.request_id)},\"provider\":${std.json.encode<str>(r.provider)},\"model\":${std.json.encode<str>(r.model)},\"content\":${std.json.encode<str>(r.content)},\"cache_hit\":${r.cache_hit},\"failover_count\":${outcome.failover_count},\"dlp_redactions\":${dlp_redactions},\"cost_usd_micros\":${r.cost_usd_micros},\"usage\":{\"input_tokens\":${r.usage.input_tokens},\"output_tokens\":${r.usage.output_tokens},\"cached_tokens\":${r.usage.cached_tokens},\"total_tokens\":${total_tok}}}"
+}
+
+priv fn reply_tool_and_count(move s: McpServer, id: mcp.CallId, move result: mcp.Tool.Result) -> McpServer {
+    let is_err = result.is_error()
+    let McpServer { config, session, stats, next_req_id, initialized } = move s
+    let _ = session.reply_tool(id, move result)
+    let next_stats = if is_err { McpStats { tool_errors: stats.tool_errors + 1u64, ..stats } } else { stats }
+    McpServer { config, session, stats: next_stats, next_req_id, initialized }
+}
+
+priv fn reply_error_and_count(move s: McpServer, id: mcp.CallId, move err: jsonrpc.RpcError) -> McpServer {
+    let McpServer { config, session, stats, next_req_id, initialized } = move s
+    let _ = session.reply_error(id, move err)
+    let next_stats = McpStats { tool_errors: stats.tool_errors + 1u64, ..stats }
+    McpServer { config, session, stats: next_stats, next_req_id, initialized }
+}
+
+priv fn drain_outbound(move s: McpServer) -> (McpServer, Vec<str>) {
+    let McpServer { config, session, stats, next_req_id, initialized } = move s
+    let frames: Vec<str> = Vec.new<str>()
+    if session.has_outbound() {
+        for frame in move session.take_outbound() { frames.push(frame.bytes.into_str_lossy()) }
+    }
+    let next_stats = McpStats { outbound_frames: stats.outbound_frames + frames.len(), ..stats }
+    (McpServer { config, session, stats: next_stats, next_req_id, initialized }, frames)
+}
+
+priv fn handle_status(move s: McpServer, call: mcp.Tool.Call) -> McpServer needs { McpBackend } {
+    let st = s.stats
+    let body = "{\"server\":{\"messages_received\":${st.messages_received},\"parse_errors\":${st.parse_errors},\"tool_calls\":${st.tool_calls},\"status_calls\":${st.status_calls + 1u64},\"health_calls\":${st.health_calls},\"route_calls\":${st.route_calls},\"drain_calls\":${st.drain_calls},\"tool_errors\":${st.tool_errors},\"dlp_redactions\":${st.dlp_redactions},\"outbound_frames\":${st.outbound_frames},\"next_req_id\":${s.next_req_id},\"initialized\":${s.initialized}},\"backend\":${normalise_json_obj(McpBackend.status_json())}}"
+    let next_s = McpServer { stats: McpStats { status_calls: st.status_calls + 1u64, ..st }, ..s }
+    reply_tool_and_count(move next_s, call.id, mcp.Tool.Result.text(body))
+}
+
+priv fn handle_health(move s: McpServer, call: mcp.Tool.Call) -> McpServer needs { McpBackend } {
+    let (healthy, raw) = McpBackend.health_json()
+    let body = "{\"healthy\":${healthy},\"details\":${normalise_json_obj(raw)}}"
+    let next_s = McpServer { stats: McpStats { health_calls: s.stats.health_calls + 1u64, ..s.stats }, ..s }
+    let res = if healthy { mcp.Tool.Result.text(body) } else { mcp.Tool.Result.error(body) }
+    reply_tool_and_count(move next_s, call.id, move res)
+}
+
+priv fn resolve_route_policy(base: bloodpool.model.ZdrPolicy, args: McpRouteArgs) -> Result<bloodpool.model.ZdrPolicy, str> {
+    let residency = match args.residency {
+        .Some(raw) => match bloodpool.model.DataResidency.from_str(raw) {
+            .Some(r) => r,
+            .None => return .Err("invalid residency value: '${raw}'"),
+        },
+        .None => base.residency,
+    }
+    .Ok(bloodpool.model.ZdrPolicy {
+        require_zero_retention: args.require_zero_retention ?? base.require_zero_retention,
+        residency,
+        allow_training: base.allow_training,
+        allow_fallback_cross_region: base.allow_fallback_cross_region,
+    })
+}
+
+priv fn handle_route(move s: McpServer, call: mcp.Tool.Call) -> McpServer needs { McpBackend } {
+    let next_s = McpServer { stats: McpStats { route_calls: s.stats.route_calls + 1u64, ..s.stats }, ..s }
+    let args = call.decode<McpRouteArgs>() catch {
+        bad => return reply_tool_and_count(move next_s, call.id, mcp.Tool.Result.error("invalid route arguments: ${bad.format()}")),
+    }
+    let model = args.model.trim()
+    if model.is_empty() || has_ctrl_byte(model) {
+        return reply_tool_and_count(move next_s, call.id, mcp.Tool.Result.error("model must be non-empty and free of control characters"))
+    }
+    let max_prompt: u64 = next_s.config.max_prompt_bytes
+    if args.prompt.is_empty() || args.prompt.len() > max_prompt {
+        return reply_tool_and_count(move next_s, call.id, mcp.Tool.Result.error("prompt must be 1..=${max_prompt} bytes"))
+    }
+    let policy = match resolve_route_policy(next_s.config.default_policy, args) {
+        .Ok(p) => p,
+        .Err(msg) => return reply_tool_and_count(move next_s, call.id, mcp.Tool.Result.error(msg)),
+    }
+    let req_id: str = "mcp-${next_s.next_req_id}"
+    let assigned_s = McpServer { next_req_id: next_s.next_req_id + 1u64, ..next_s }
+    let req = bloodpool.model.ChatRequest {
+        request_id: req_id, model: model.clone(),
+        messages: [bloodpool.model.Message { role: .User, content: args.prompt.clone() }],
+        system_prompt: args.system.clone(), tools: Vec.new<bloodpool.model.ToolDefinition>(),
+        max_tokens: args.max_tokens, client_id: args.client_id.clone(), policy,
+    }
+    let (clean_req, dlp) = bloodpool.security.redact_request(req, bloodpool.security.RedactionCounters.zero())
+    let dlp_s = McpServer { stats: McpStats { dlp_redactions: assigned_s.stats.dlp_redactions + dlp.total, ..assigned_s.stats }, ..assigned_s }
+    let preferred: Option<str> = match args.provider {
+        .Some(p) => { let t = p.trim(); if t.is_empty() { .None } else { .Some(t.clone()) } },
+        .None => .None,
+    }
+    let outcome = McpBackend.route(clean_req, preferred) catch {
+        err => return reply_tool_and_count(move dlp_s, call.id, mcp.Tool.Result.error("${err.code}: ${err.message}")),
+    }
+    reply_tool_and_count(move dlp_s, call.id, mcp.Tool.Result.text(encode_route_result(outcome, dlp.total)))
+}
+
+priv fn handle_drain(move s: McpServer, call: mcp.Tool.Call) -> McpServer needs { McpBackend } {
+    let next_s = McpServer { stats: McpStats { drain_calls: s.stats.drain_calls + 1u64, ..s.stats }, ..s }
+    let args = call.decode<McpDrainArgs>() catch {
+        bad => return reply_tool_and_count(move next_s, call.id, mcp.Tool.Result.error("invalid drain arguments: ${bad.format()}")),
+    }
+    let provider = args.provider.trim()
+    if provider.is_empty() || provider.len() > DEFAULT_MCP_MAX_PROVIDER_LEN || has_ctrl_byte(provider) {
+        return reply_tool_and_count(move next_s, call.id, mcp.Tool.Result.error("provider must be 1..=${DEFAULT_MCP_MAX_PROVIDER_LEN} printable bytes"))
+    }
+    let reason = match args.reason {
+        .Some(r) => {
+            if r.len() > DEFAULT_MCP_MAX_REASON_LEN || has_ctrl_byte(r) {
+                return reply_tool_and_count(move next_s, call.id, mcp.Tool.Result.error("reason exceeds limit or contains control characters"))
+            }
+            r.clone()
+        },
+        .None => "",
+    }
+    let outcome = McpBackend.set_draining(provider.clone(), args.draining ?? true, reason) catch {
+        err => return reply_tool_and_count(move next_s, call.id, mcp.Tool.Result.error("${err.code}: ${err.message}")),
+    }
+    reply_tool_and_count(move next_s, call.id, mcp.Tool.Result.text(std.json.encode<McpDrainOutcome>(outcome)))
+}
+
+priv fn handle_tool_call(move s: McpServer, call: mcp.Tool.Call) -> McpServer needs { McpBackend } {
+    let next_s = McpServer { stats: McpStats { tool_calls: s.stats.tool_calls + 1u64, ..s.stats }, ..s }
+    if call.name == MCP_TOOL_STATUS { handle_status(move next_s, call) }
+    else if call.name == MCP_TOOL_HEALTH { handle_health(move next_s, call) }
+    else if call.name == MCP_TOOL_ROUTE { handle_route(move next_s, call) }
+    else if call.name == MCP_TOOL_DRAIN { handle_drain(move next_s, call) }
+    else {
+        let unk_s = McpServer { stats: McpStats { unknown_tools: next_s.stats.unknown_tools + 1u64, ..next_s.stats }, ..next_s }
+        let err = jsonrpc.RpcError { code: jsonrpc.ERR_METHOD_NOT_FOUND, message: "unknown tool: ${call.name}", data: .None }
+        reply_error_and_count(move unk_s, call.id, move err)
+    }
+}
+
+priv fn handle_event(move s: McpServer, move ev: mcp.Event) -> McpServer needs { McpBackend } {
+    match move ev {
+        .Initialized { .. } => McpServer { initialized: true, ..s },
+        .CallTool { call } => handle_tool_call(move s, call),
+        .Cancelled { .. } => McpServer { stats: McpStats { cancelled_events: s.stats.cancelled_events + 1u64, ..s.stats }, ..s },
+        _ => s,
+    }
+}
+
+/// Feeds one JSON-RPC 2.0 MCP message into [[McpServer]], threading state explicitly.
+/// Returns `(updated_server, outbound_frames)` where every frame is compact and newline-free.
+pub fn McpServer.feed_message(move s: McpServer, message: [u8]) -> (McpServer, Vec<str>) needs { McpBackend } {
+    let parse_err_inc: u64 = match validate_jsonrpc_frame(message) { .Ok(()) => 0u64, .Err(_) => 1u64 }
+    let McpServer { config, session, stats, next_req_id, initialized } = move s
+    let counted_stats = McpStats { messages_received: stats.messages_received + 1u64, parse_errors: stats.parse_errors + parse_err_inc, ..stats }
+    let maybe_ev = session.feed(message)
+    let was_none = maybe_ev is .None
+    let after_feed = McpServer { config, session, stats: counted_stats, next_req_id, initialized }
+    let after_ev = match move maybe_ev { .Some(ev) => handle_event(move after_feed, move ev), .None => after_feed }
+    let (drained, frames) = drain_outbound(move after_ev)
+    if was_none && !frames.is_empty() && frames[0].contains("-32602") && frames[0].contains("unknown tool:") {
+        let st = drained.stats
+        let upd = McpServer { stats: McpStats { unknown_tools: st.unknown_tools + 1u64, tool_errors: st.tool_errors + 1u64, ..st }, ..drained }
+        return (upd, frames)
+    }
+    (drained, frames)
+}
+
+/// Serves [[McpServer]] over newline-delimited stdio via 1P `mcp.stdio.Runner`.
+/// Returns `(updated_server, stop_reason)` with all accumulated state preserved.
+pub fn McpServer.serve_stdio(
+    move s: McpServer,
+    runner_cfg: mcp.stdio.Config = mcp.stdio.Config {},
+) -> (McpServer, mcp.stdio.StopReason) needs { std.sys.Stdio, McpBackend } fails { mcp.stdio.Error } {
+    let runner = mcp.stdio.Runner.new(runner_cfg)
+    let cur = s
+    loop {
+        let McpServer { config, session, stats, next_req_id, initialized } = move cur
+        let ev_opt = runner.next(mut session)?
+        let inc: u64 = if ev_opt is .Some(_) { 1u64 } else { 0u64 }
+        let restored = McpServer { config, session, stats: McpStats { messages_received: stats.messages_received + inc, ..stats }, next_req_id, initialized }
+        let .Some(ev) = move ev_opt else { return (restored, runner.stop_reason()) }
+        cur = handle_event(move restored, move ev)
+    }
+}

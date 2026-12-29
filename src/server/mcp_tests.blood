@@ -1,0 +1,311 @@
+/// Deterministic unit tests for `bloodpool.server.mcp_server`.
+/// Zero wall-clock sleeps, zero `pub` items, and direct assertions on returned `McpServer` state.
+namespace bloodpool.server
+
+struct FakeMcpBackendState {
+    status_json: str,
+    healthy: bool,
+    health_json: str,
+    route_calls: u64,
+    last_req_id: str,
+    last_model: str,
+    last_prompt: str,
+    last_provider: Option<str>,
+    last_residency: bloodpool.model.DataResidency,
+    last_require_zdr: bool,
+    route_err: Option<McpBackendError>,
+    drain_calls: u64,
+    last_drain_provider: str,
+    last_drain_flag: bool,
+    last_drain_reason: str,
+    drain_err: Option<McpBackendError>,
+}
+
+fn make_mcp_backend() -> std.sync.Shared<std.sync.Mutex<FakeMcpBackendState>> {
+    std.sync.Shared.new_mutex<FakeMcpBackendState>(FakeMcpBackendState {
+        status_json: "{\"active_providers\":2,\"warm_sessions\":3}",
+        healthy: true,
+        health_json: "{\"providers\":{\"primary\":\"healthy\"}}",
+        route_calls: 0u64, last_req_id: "", last_model: "", last_prompt: "",
+        last_provider: .None, last_residency: .Any, last_require_zdr: false, route_err: .None,
+        drain_calls: 0u64, last_drain_provider: "", last_drain_flag: false, last_drain_reason: "", drain_err: .None,
+    })
+}
+
+fn drop_mcp_backend(move sh: std.sync.Shared<std.sync.Mutex<FakeMcpBackendState>>) {
+    std.sync.Shared.release_mutex<FakeMcpBackendState>(move sh)
+}
+
+layer FakeMcpBackend(move sh: std.sync.Shared<std.sync.Mutex<FakeMcpBackendState>>): McpBackend {
+    defer drop_mcp_backend(move sh)
+    fn status_json() -> str { sh.with_mutex { st => st.status_json.clone() } }
+    fn health_json() -> (bool, str) { sh.with_mutex { st => (st.healthy, st.health_json.clone()) } }
+    fn route(req: bloodpool.model.ChatRequest, preferred_provider: Option<str>) -> McpRouteOutcome fails { McpBackendError } {
+        let maybe_err: Option<McpBackendError> = sh.with_mutex { mut st =>
+            st.route_calls = st.route_calls + 1u64
+            st.last_req_id = req.request_id.clone()
+            st.last_model = req.model.clone()
+            st.last_prompt = if req.messages.is_empty() { "" } else { req.messages[0].content.clone() }
+            st.last_provider = preferred_provider.clone()
+            st.last_residency = req.policy.residency
+            st.last_require_zdr = req.policy.require_zero_retention
+            st.route_err.clone()
+        }
+        if maybe_err is .Some(err) { fail err }
+        McpRouteOutcome {
+            response: bloodpool.model.ChatResponse {
+                request_id: req.request_id.clone(),
+                provider: (preferred_provider ?? "primary").clone(),
+                provider_kind: .Anthropic,
+                model: req.model.clone(),
+                content: "routed-ok",
+                tool_calls: Vec.new<bloodpool.model.ToolCall>(),
+                finish_reason: .Stop,
+                usage: bloodpool.model.TokenUsage { input_tokens: 12u64, output_tokens: 5u64, cached_tokens: 4u64, reasoning_tokens: 0u64 },
+                cost_usd_micros: 420u64,
+                cache_hit: true,
+            },
+            failover_count: 1u64,
+        }
+    }
+    fn set_draining(provider: str, draining: bool, reason: str) -> McpDrainOutcome fails { McpBackendError } {
+        let maybe_err: Option<McpBackendError> = sh.with_mutex { mut st =>
+            st.drain_calls = st.drain_calls + 1u64
+            st.last_drain_provider = provider.clone()
+            st.last_drain_flag = draining
+            st.last_drain_reason = reason.clone()
+            st.drain_err.clone()
+        }
+        if maybe_err is .Some(err) { fail err }
+        McpDrainOutcome {
+            provider: provider.clone(), draining,
+            previous_health: "healthy",
+            current_health: if draining { "draining" } else { "healthy" },
+            message: reason.clone(),
+        }
+    }
+}
+
+fn handshake_init_msg(id: u64) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test-client\",\"version\":\"1.0\"}}}"
+}
+
+fn handshake_initialized_note() -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+}
+
+fn tool_call_msg(id: u64, name: str, args_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"tools/call\",\"params\":{\"name\":${std.json.encode<str>(name)},\"arguments\":${args_json}}}"
+}
+
+fn handshake_server(move s: McpServer) -> McpServer needs { McpBackend } {
+    let (s1, out1) = McpServer.feed_message(move s, handshake_init_msg(1u64))
+    assert(out1.len() == 1u64)
+    assert(!McpServer.is_initialized(s1))
+    let (s2, out2) = McpServer.feed_message(move s1, handshake_initialized_note())
+    assert(out2.is_empty())
+    assert(McpServer.is_initialized(s2))
+    s2
+}
+
+fn make_synth_cred() -> str {
+    let pfx: str = "sk"
+    let mid: str = "-ant-api03-"
+    let tail: str = "ABCDEFGHIJKLMNOPQRSTUVWX1234567890"
+    "${pfx}${mid}${tail}"
+}
+
+fn new_server_opt() -> Option<McpServer> {
+    match try { McpServer.new()? } { .Ok(s) => .Some(s), .Err(_) => .None }
+}
+
+test "catalog lists all four bloodpool tools" {
+    let be = make_mcp_backend()
+    provide { FakeMcpBackend(move be.share()) } {
+        let .Some(s) = new_server_opt() else { assert(false); return }
+        let s1 = handshake_server(move s)
+        let (s2, out) = McpServer.feed_message(move s1, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}")
+        assert(out.len() == 1u64)
+        let body = out[0]
+        assert(body.contains(MCP_TOOL_STATUS))
+        assert(body.contains(MCP_TOOL_ROUTE))
+        assert(body.contains(MCP_TOOL_HEALTH))
+        assert(body.contains(MCP_TOOL_DRAIN))
+        assert(McpServer.is_initialized(s2))
+        assert(McpServer.phase_name(s2) == "ready")
+        assert(McpServer.stats(s2).messages_received == 3u64)
+        assert(McpServer.stats(s2).outbound_frames == 2u64)
+    }
+    drop_mcp_backend(move be)
+}
+
+test "state threading persists stats next_req_id and initialized" {
+    let be = make_mcp_backend()
+    provide { FakeMcpBackend(move be.share()) } {
+        let .Some(s) = new_server_opt() else { assert(false); return }
+        assert(McpServer.next_req_id(s) == 1u64)
+        assert(!McpServer.is_initialized(s))
+        let s1 = handshake_server(move s)
+        let (s2, o_st) = McpServer.feed_message(move s1, tool_call_msg(2u64, MCP_TOOL_STATUS, "{}"))
+        assert(o_st.len() == 1u64)
+        assert(o_st[0].contains("active_providers"))
+        let (s3, o_hl) = McpServer.feed_message(move s2, tool_call_msg(3u64, MCP_TOOL_HEALTH, "{}"))
+        assert(o_hl.len() == 1u64)
+        assert(o_hl[0].contains("true"))
+        let (s4, o_r1) = McpServer.feed_message(move s3, tool_call_msg(4u64, MCP_TOOL_ROUTE, "{\"model\":\"claude-sonnet\",\"prompt\":\"first\"}"))
+        assert(o_r1.len() == 1u64)
+        assert(o_r1[0].contains("mcp-1"))
+        let (s5, o_r2) = McpServer.feed_message(move s4, tool_call_msg(5u64, MCP_TOOL_ROUTE, "{\"model\":\"claude-sonnet\",\"prompt\":\"second\",\"provider\":\"matilda\"}"))
+        assert(o_r2.len() == 1u64)
+        assert(o_r2[0].contains("mcp-2"))
+        assert(o_r2[0].contains("matilda"))
+        let (s6, o_dr) = McpServer.feed_message(move s5, tool_call_msg(6u64, MCP_TOOL_DRAIN, "{\"provider\":\"primary\"}"))
+        assert(o_dr.len() == 1u64)
+        assert(o_dr[0].contains("draining"))
+        let st = McpServer.stats(s6)
+        assert(McpServer.is_initialized(s6))
+        assert(McpServer.next_req_id(s6) == 3u64)
+        assert(st.messages_received == 7u64)
+        assert(st.tool_calls == 5u64)
+        assert(st.status_calls == 1u64)
+        assert(st.health_calls == 1u64)
+        assert(st.route_calls == 2u64)
+        assert(st.drain_calls == 1u64)
+        assert(st.tool_errors == 0u64)
+        assert(st.outbound_frames == 6u64)
+    }
+    drop_mcp_backend(move be)
+}
+
+test "route redacts secrets and enforces residency policy" {
+    let be = make_mcp_backend()
+    let synth = make_synth_cred()
+    provide { FakeMcpBackend(move be.share()) } {
+        let .Some(s) = new_server_opt() else { assert(false); return }
+        let s1 = handshake_server(move s)
+        let args = "{\"model\":\"claude-sonnet\",\"prompt\":\"leak ${synth}\",\"residency\":\"au\",\"require_zero_retention\":true}"
+        let (s2, out) = McpServer.feed_message(move s1, tool_call_msg(2u64, MCP_TOOL_ROUTE, args))
+        assert(out.len() == 1u64)
+        assert(out[0].contains("routed-ok"))
+        assert(McpServer.stats(s2).dlp_redactions >= 1u64)
+        assert(McpServer.next_req_id(s2) == 2u64)
+    }
+    be.with_mutex { b =>
+        assert(b.route_calls == 1u64)
+        assert(b.last_req_id == "mcp-1")
+        assert(!b.last_prompt.contains(synth))
+        assert(b.last_residency == .Au)
+        assert(b.last_require_zdr)
+    }
+    drop_mcp_backend(move be)
+}
+
+test "route rejects bad args and records tool errors" {
+    let be = make_mcp_backend()
+    provide { FakeMcpBackend(move be.share()) } {
+        let .Some(s) = new_server_opt() else { assert(false); return }
+        let s1 = handshake_server(move s)
+        let (s2, o1) = McpServer.feed_message(move s1, tool_call_msg(2u64, MCP_TOOL_ROUTE, "{\"model\":\"m\",\"prompt\":\"p\",\"residency\":\"mars\"}"))
+        assert(o1[0].contains("isError"))
+        let (s3, o2) = McpServer.feed_message(move s2, tool_call_msg(3u64, MCP_TOOL_ROUTE, "{\"model\":\"m\",\"prompt\":\"p\",\"extra\":1}"))
+        assert(o2[0].contains("isError"))
+        let (s4, o3) = McpServer.feed_message(move s3, tool_call_msg(4u64, MCP_TOOL_ROUTE, "{\"model\":\"\",\"prompt\":\"p\"}"))
+        assert(o3[0].contains("isError"))
+        let st = McpServer.stats(s4)
+        assert(st.route_calls == 3u64)
+        assert(st.tool_errors == 3u64)
+        assert(McpServer.next_req_id(s4) == 1u64)
+    }
+    drop_mcp_backend(move be)
+}
+
+test "drain toggles flag and rejects invalid provider" {
+    let be = make_mcp_backend()
+    provide { FakeMcpBackend(move be.share()) } {
+        let .Some(s) = new_server_opt() else { assert(false); return }
+        let s1 = handshake_server(move s)
+        let (s2, o1) = McpServer.feed_message(move s1, tool_call_msg(2u64, MCP_TOOL_DRAIN, "{\"provider\":\"ollama\",\"draining\":false,\"reason\":\"recovered\"}"))
+        assert(o1.len() == 1u64)
+        assert(o1[0].contains("healthy"))
+        let (s3, o2) = McpServer.feed_message(move s2, tool_call_msg(3u64, MCP_TOOL_DRAIN, "{\"provider\":\"  \"}"))
+        assert(o2[0].contains("isError"))
+        let st = McpServer.stats(s3)
+        assert(st.drain_calls == 2u64)
+        assert(st.tool_errors == 1u64)
+    }
+    be.with_mutex { b =>
+        assert(b.drain_calls == 1u64)
+        assert(b.last_drain_provider == "ollama")
+        assert(!b.last_drain_flag)
+        assert(b.last_drain_reason == "recovered")
+    }
+    drop_mcp_backend(move be)
+}
+
+test "unhealthy backend returns tool error and unknown tool increments counters" {
+    let be = make_mcp_backend()
+    be.with_mutex { mut b => b.healthy = false; b.health_json = "{\"reason\":\"all down\"}" }
+    provide { FakeMcpBackend(move be.share()) } {
+        let .Some(s) = new_server_opt() else { assert(false); return }
+        let s1 = handshake_server(move s)
+        let (s2, o_hl) = McpServer.feed_message(move s1, tool_call_msg(2u64, MCP_TOOL_HEALTH, "{}"))
+        assert(o_hl[0].contains("all down"))
+        assert(o_hl[0].contains("isError"))
+        let (s3, o_unk) = McpServer.feed_message(move s2, tool_call_msg(3u64, "bloodpool_nope", "{}"))
+        assert(o_unk[0].contains("-32602"))
+        assert(o_unk[0].contains("unknown tool"))
+        let st = McpServer.stats(s3)
+        assert(st.health_calls == 1u64)
+        assert(st.unknown_tools == 1u64)
+        assert(st.tool_errors == 2u64)
+    }
+    drop_mcp_backend(move be)
+}
+
+test "invalid jsonrpc and batches increment parse errors" {
+    let be = make_mcp_backend()
+    provide { FakeMcpBackend(move be.share()) } {
+        let .Some(s) = new_server_opt() else { assert(false); return }
+        let (s1, o1) = McpServer.feed_message(move s, "{bad json")
+        assert(o1.len() == 1u64)
+        assert(o1[0].contains("-32700"))
+        let (s2, o2) = McpServer.feed_message(move s1, "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}]")
+        assert(o2.len() == 1u64)
+        assert(o2[0].contains("-32600"))
+        let st = McpServer.stats(s2)
+        assert(st.messages_received == 2u64)
+        assert(st.parse_errors == 2u64)
+        assert(st.outbound_frames == 2u64)
+    }
+    drop_mcp_backend(move be)
+}
+
+test "modern 2026-07-28 stateless status call works without handshake" {
+    let be = make_mcp_backend()
+    provide { FakeMcpBackend(move be.share()) } {
+        let .Some(s) = new_server_opt() else { assert(false); return }
+        let msg = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"bloodpool_status\",\"arguments\":{},\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}"
+        let (s1, out) = McpServer.feed_message(move s, msg)
+        assert(out.len() == 1u64)
+        assert(out[0].contains("active_providers"))
+        assert(!McpServer.is_initialized(s1))
+        assert(McpServer.stats(s1).status_calls == 1u64)
+        assert(McpServer.stats(s1).outbound_frames == 1u64)
+    }
+    drop_mcp_backend(move be)
+}
+
+test "cancelled notification and invalid config are handled" {
+    let bad_res = try { McpServer.new(McpServerConfig { max_message_bytes: 0u64 })? }
+    assert(bad_res is .Err(_))
+    let be = make_mcp_backend()
+    provide { FakeMcpBackend(move be.share()) } {
+        let .Some(s) = new_server_opt() else { assert(false); return }
+        let s1 = handshake_server(move s)
+        let (s2, out) = McpServer.feed_message(move s1, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":99,\"reason\":\"abort\"}}")
+        assert(out.is_empty())
+        assert(McpServer.stats(s2).cancelled_events == 1u64)
+        assert(McpServer.max_message_bytes(s2) == DEFAULT_MCP_MAX_MESSAGE_BYTES)
+    }
+    drop_mcp_backend(move be)
+}
