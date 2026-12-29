@@ -311,3 +311,33 @@ test "doctor_check_config accepts valid config and flags unallowlisted egress an
     assert(ok_good && rep_good.contains("\"ok\":true"))
     assert(!ok_bad && rep_bad.contains("egress denied") && rep_bad.contains("invalid socket path"))
 }
+
+test "Blood 0.0.26 ClientError.status and map_adapter_err treat status 0 as None" {
+    let req_err = http.ClientError.Request { method: http.Method.Get, url: "https://api.example.test", kind: http.RequestError.Cancelled }
+    let zero_resp = http.ClientError.Response {
+        method: http.Method.Post,
+        url: "https://api.example.test",
+        status: 0u16,
+        headers: http.ClientHeaders.new(),
+        body: Vec.new<u8>(),
+        kind: http.ResponseError.Malformed { detail: "empty reply" },
+    }
+    let real_resp = http.ClientError.Response {
+        method: http.Method.Post,
+        url: "https://api.example.test",
+        status: 503u16,
+        headers: http.ClientHeaders.new(),
+        body: Vec.new<u8>(),
+        kind: http.ResponseError.Status,
+    }
+    assert(http.ClientError.status(req_err).is_none())
+    assert(http.ClientError.status(zero_resp).is_none())
+    assert(http.ClientError.status(real_resp) == .Some(503u16))
+
+    let (h0, o0, c0, m0) = map_adapter_err(providers.AdapterError.HttpStatus { status: 0u16, message: "empty reply", retry_after: .None })
+    assert(h0 == 502u16 && o0.is_none() && c0 == "upstream_http_error" && m0 == "empty reply")
+    let (h429, o429, _, _) = map_adapter_err(providers.AdapterError.HttpStatus { status: 429u16, message: "slow down", retry_after: .None })
+    assert(h429 == 429u16 && o429 == .Some(429u16))
+    let (hr0, or0, _, _) = map_adapter_err(providers.AdapterError.RedirectForbidden { status: 0u16, url: "https://api.example.test" })
+    assert(hr0 == 502u16 && or0.is_none())
+}

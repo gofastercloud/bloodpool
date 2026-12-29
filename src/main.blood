@@ -172,11 +172,17 @@ fn select_primary_provider(cfg: model.GatewayConfig, preferred: Option<str>, req
 }
 fn build_egress_policy(cfg: model.GatewayConfig, req_policy: model.ZdrPolicy) -> security.EgressPolicy { security.EgressPolicy { allowed_hosts: cfg.allowed_hosts.clone(), zdr: req_policy, allow_loopback: true, require_https: false } }
 
+fn non_zero_status(status: u16) -> Option<u16> { if status == 0u16 { .None } else { .Some(status) } }
+
 fn map_adapter_err(err: providers.AdapterError) -> (u16, Option<u16>, str, str) {
     match err {
-        .HttpStatus { status, message, .. } => (status, .Some(status), "upstream_http_error", message.clone()),
+        .HttpStatus { status, message, .. } => {
+            let opt_st = non_zero_status(status)
+            let http_st: u16 = opt_st ?? 502u16
+            (http_st, opt_st, "upstream_http_error", message.clone())
+        },
         .EgressDenied { message } => (403u16, .None, "egress_denied", message.clone()),
-        .RedirectForbidden { status, .. } => (502u16, .Some(status), "redirect_forbidden", "upstream redirect blocked"),
+        .RedirectForbidden { status, .. } => (502u16, non_zero_status(status), "redirect_forbidden", "upstream redirect blocked"),
         .Timeout { phase } => (504u16, .Some(504u16), "upstream_timeout", "timeout during ${phase}"),
         .CredentialHeaderForbidden { header, .. } => (500u16, .None, "config_error", "forbidden credential header '${header}'"),
         .ResponseTooLarge { .. } => (502u16, .None, "response_too_large", "upstream response exceeded limit"),
@@ -268,7 +274,7 @@ fn dispatch_chat_with_runtime(mut rt: PoolRuntime, req: model.ChatRequest, prefe
     if prof.kind == .AcpStdio {
         match try { dispatch_acp_provider(prof, req, now_ns)? } {
             .Ok(resp) => { rt.pool.release(move lease, true, now_ns); record_outcome(mut rt, prof.name, true, .None, "", resp.duration_ms, now_ns); return (server.ChatExecution { response: model.ChatResponse { cache_hit: was_warm || resp.cache_hit, ..resp }, failover_count: fc }, false) },
-            .Err(err) => { rt.pool.release(move lease, false, now_ns); record_outcome(mut rt, prof.name, false, .Some(err.status), err.message.clone(), 0u64, now_ns); fail err },
+            .Err(err) => { rt.pool.release(move lease, false, now_ns); record_outcome(mut rt, prof.name, false, non_zero_status(err.status), err.message.clone(), 0u64, now_ns); fail err },
         }
     }
     // Pass `mut rt.dedup` directly (never a copy) so provider_response_id dedup persists across requests.
