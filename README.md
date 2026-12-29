@@ -1,6 +1,6 @@
 # BloodPool
 
-A tiny, security-first warm multi-provider agent and LLM multiplexer daemon written in pure Blood (`0.0.25`) under the MIT licence.
+A tiny, security-first warm multi-provider agent and LLM multiplexer daemon written in pure Blood (`0.0.26`) under the MIT licence.
 
 BloodPool works with any coding agent, CLI, or application over a hardened `0700` Unix domain socket, OpenAI-compatible HTTP/JSON, and stdio MCP — zero caller lock-in, strict egress security from day one, and optional native Telltale telemetry.
 
@@ -120,10 +120,28 @@ Run `bloodpool mcp --config ./config.yaml` from any MCP-capable client to access
 - `bloodpool_route` — Dispatch a DLP-redacted inference request with optional `provider`, `residency`, and `require_zero_retention` overrides.
 - `bloodpool_drain` — Drain or un-drain a named provider without losing its underlying probe-driven health state.
 
+## Benchmarks
+
+Verified release-build measurements on macOS `27.3.0` (`arm64`, Apple M5, Blood `0.0.26`) via [`benchmarks/bench_bloodpool.sh`](benchmarks/bench_bloodpool.sh) (full breakdown and caveats in [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md)):
+
+| Metric | Result |
+| --- | --- |
+| Release binary size | **`2.63 MiB`** (`2,756,630` bytes) |
+| RSS (idle / peak under 8-worker stress) | **`2.72 MiB`** / **`3.36 MiB`** |
+| Cold start to first `/v1/health` `200` | `12.84 ms` (warm cache) / `42.34 ms` (cold cache) |
+| `GET /v1/health` UDS latency / throughput | **`0.030 ms` p50** / `0.035 ms` p95 / `0.053 ms` p99 (**`27,547 req/s`**) |
+| `GET /v1/status` UDS latency / throughput | **`0.032 ms` p50** / `0.038 ms` p95 / `0.041 ms` p99 (**`27,674 req/s`**) |
+| Loop-breaker `429` fast-path rejection | Trips at `#3`; **`0.028 ms` p50** / `0.046 ms` p95 / `0.080 ms` p99 (**`29,942 req/s`**) |
+| `POST /v1/chat/completions` (`acp_stdio` mock) | `26.352 ms` p50 (`36.4 req/s`); concurrent `8`-worker stress: `35.1 req/s`, `0` errors |
+| Layer-1 DLP overhead (6 synthetic patterns/req) | `+0.558 ms` p50 (`+2.1%`); `360` redactions verified, zero raw leakage |
+| Failover (`primary` `502` × 3 → `secondary`) | HTTP `200` via `secondary-bench` in **`25.559 ms`** |
+| Live Telltale (`bloodpool_*`) | `9/9` canonical metrics delivered (`61` batches, `549` samples); absent socket degrades silently to HTTP `200` |
+
 ## Documentation
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — Layer ordering, request lifecycle, pooling, routing, and telemetry design.
 - [SECURITY.md](SECURITY.md) — Threat model, DLP/SSRF controls, credential custody, and vulnerability reporting.
+- [benchmarks/RESULTS.md](benchmarks/RESULTS.md) — Reproducible benchmark methodology, full percentile tables, and follow-up findings.
 - [skills/bloodpool/SKILL.md](skills/bloodpool/SKILL.md) — Generic integration skill guide for coding agents and CLI tools.
 
 ## Licence
