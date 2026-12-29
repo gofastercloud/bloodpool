@@ -1,0 +1,418 @@
+/// Canonical prompt prefix SHA-256 hashing and LRU cache pinning for BloodPool.
+/// Built on `std.crypto.Sha256` and 1P `pkg/cache` (`cache.Lru`), pure and deterministic.
+namespace bloodpool.pool
+
+/// Domain separation prefix included in every canonical prompt prefix digest.
+priv const PREFIX_DOMAIN_TAG: str = "bloodpool-prefix-v1\0"
+
+/// Errors raised when constructing or mutating a [[PrefixCache]].
+@derive(Copy, Eq, Show)
+pub enum PrefixError {
+    InvalidCapacity,
+    EmptyPrefixHash,
+    EmptyProvider,
+}
+
+/// Pinned mapping from a canonical SHA-256 prompt prefix hash to a warm provider session.
+@derive(Eq, Show, std.Json)
+pub struct PrefixPin {
+    pub prefix_hash: str,
+    pub provider: str,
+    pub session_id: str,
+    pub pinned_at_ns: u64,
+    pub last_hit_at_ns: u64,
+    pub expires_at_ns: u64,
+    pub hit_count: u64,
+}
+
+/// Snapshot of occupancy and deterministic lifetime counters for a [[PrefixCache]].
+@derive(Copy, Eq, Show, std.Json)
+pub struct PrefixCacheStats {
+    pub entries: u64,
+    pub capacity: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub pins: u64,
+    pub updates: u64,
+    pub evictions: u64,
+    pub expirations: u64,
+    pub invalidations: u64,
+}
+
+/// Bounded exact-LRU cache pinning canonical prompt prefix SHA-256 hashes to warm sessions.
+pub struct PrefixCache {
+    priv lru: cache.Lru<str, PrefixPin>,
+    priv ttl_ns: u64,
+    priv hits: u64,
+    priv misses: u64,
+    priv pins: u64,
+    priv updates: u64,
+    priv evictions: u64,
+    priv expirations: u64,
+    priv invalidations: u64,
+}
+
+priv fn hex_digit(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+/// Formats a 32-byte SHA-256 digest as a 64-character lowercase hexadecimal string.
+pub fn digest_to_hex(digest: [u8; 32]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0..32u64 {
+        let b: u8 = digest[i]
+        out.push_byte(hex_digit(b >> 4u8))
+        out.push_byte(hex_digit(b & 0x0fu8))
+    }
+    out.to_str() catch { _ => "" }
+}
+
+/// Computes the lowercase hex SHA-256 digest of `data`.
+pub fn sha256_hex(data: [u8]) -> str {
+    digest_to_hex(std.crypto.sha256(data))
+}
+
+priv fn normalise_text(raw: str) -> str {
+    let trimmed: str = raw.trim()
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    let i: u64 = 0u64
+    while i < trimmed.len() {
+        let b: u8 = trimmed.byte(i)
+        if b == 13u8 {
+            out.push_byte(10u8)
+            if i + 1u64 < trimmed.len() && trimmed.byte(i + 1u64) == 10u8 {
+                i = i + 2u64
+                continue
+            }
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    out.to_str() catch { _ => trimmed.clone() }
+}
+
+priv fn push_u64_be(mut buf: Vec<u8>, v: u64) {
+    buf.push(((v >> 56u64) & 0xffu64).to_u8())
+    buf.push(((v >> 48u64) & 0xffu64).to_u8())
+    buf.push(((v >> 40u64) & 0xffu64).to_u8())
+    buf.push(((v >> 32u64) & 0xffu64).to_u8())
+    buf.push(((v >> 24u64) & 0xffu64).to_u8())
+    buf.push(((v >> 16u64) & 0xffu64).to_u8())
+    buf.push(((v >> 8u64) & 0xffu64).to_u8())
+    buf.push((v & 0xffu64).to_u8())
+}
+
+priv fn push_tagged_str(mut buf: Vec<u8>, tag: u8, raw: str) {
+    let norm: str = normalise_text(raw)
+    let bs: Vec<u8> = std.bytes.of_str(norm)
+    buf.push(tag)
+    push_u64_be(mut buf, bs.len())
+    for b in bs {
+        buf.push(b)
+    }
+}
+
+priv fn push_opt_str(mut buf: Vec<u8>, tag: u8, opt: Option<str>) {
+    match opt {
+        .Some(s) => {
+            buf.push(1u8)
+            push_tagged_str(mut buf, tag, s)
+        },
+        .None => buf.push(0u8),
+    }
+}
+
+priv fn role_byte(role: bloodpool.model.Role) -> u8 {
+    match role {
+        .System => 0u8,
+        .User => 1u8,
+        .Assistant => 2u8,
+        .Tool => 3u8,
+    }
+}
+
+priv fn tool_precedes(a: bloodpool.model.ToolDefinition, b: bloodpool.model.ToolDefinition) -> bool {
+    let an: str = normalise_text(a.name)
+    let bn: str = normalise_text(b.name)
+    if an != bn { return an < bn }
+    let ad: str = normalise_text(a.description)
+    let bd: str = normalise_text(b.description)
+    if ad != bd { return ad < bd }
+    normalise_text(a.parameters_json) < normalise_text(b.parameters_json)
+}
+
+priv fn sorted_tool_indices(tools: Vec<bloodpool.model.ToolDefinition>) -> Vec<u64> {
+    let idxs: Vec<u64> = Vec.new<u64>()
+    for i in 0..tools.len() {
+        idxs.push(i)
+    }
+    // Insertion sort keeps canonical tool ordering deterministic with minimal overhead.
+    for i in 1..idxs.len() {
+        let cur: u64 = idxs[i]
+        let j: u64 = i
+        while j > 0u64 && tool_precedes(tools[cur], tools[idxs[j - 1u64]]) {
+            idxs[j] = idxs[j - 1u64]
+            j = j - 1u64
+        }
+        idxs[j] = cur
+    }
+    idxs
+}
+
+/// Returns the default number of leading messages treated as the cacheable prompt prefix.
+/// Excludes the final turn so subsequent requests sharing history and system prompt hit cache.
+pub fn default_prefix_message_count(req: bloodpool.model.ChatRequest) -> u64 {
+    if req.messages.len() > 1u64 { req.messages.len() - 1u64 } else { 0u64 }
+}
+
+/// Encodes the canonical, length-prefixed prompt prefix bytes for `req` covering
+/// the first `prefix_msg_count` messages (clamped to `req.messages.len()`).
+pub fn canonical_prefix_bytes(req: bloodpool.model.ChatRequest, prefix_msg_count: u64) -> Vec<u8> {
+    let buf: Vec<u8> = std.bytes.of_str(PREFIX_DOMAIN_TAG)
+    push_tagged_str(mut buf, 1u8, req.model)
+    push_opt_str(mut buf, 2u8, req.system_prompt)
+    let tool_order: Vec<u64> = sorted_tool_indices(req.tools)
+    buf.push(3u8)
+    push_u64_be(mut buf, tool_order.len())
+    for idx in tool_order {
+        let t = req.tools[idx]
+        push_tagged_str(mut buf, 10u8, t.name)
+        push_tagged_str(mut buf, 11u8, t.description)
+        push_tagged_str(mut buf, 12u8, t.parameters_json)
+    }
+    let count: u64 = if prefix_msg_count < req.messages.len() {
+        prefix_msg_count
+    } else {
+        req.messages.len()
+    }
+    buf.push(4u8)
+    push_u64_be(mut buf, count)
+    for i in 0..count {
+        let m = req.messages[i]
+        buf.push(role_byte(m.role))
+        push_tagged_str(mut buf, 20u8, m.content)
+        push_opt_str(mut buf, 21u8, m.name)
+        push_opt_str(mut buf, 22u8, m.tool_call_id)
+    }
+    buf
+}
+
+/// Computes the canonical SHA-256 hex digest for `req` covering the first `prefix_msg_count` messages.
+pub fn sha256_prefix(req: bloodpool.model.ChatRequest, prefix_msg_count: u64) -> str {
+    let buf: Vec<u8> = canonical_prefix_bytes(req, prefix_msg_count)
+    let hasher = std.crypto.Sha256.new()
+    hasher.update(buf.view_of())
+    digest_to_hex(hasher.finish())
+}
+
+/// Computes the canonical SHA-256 hex digest using [[default_prefix_message_count]].
+pub fn sha256_request_prefix(req: bloodpool.model.ChatRequest) -> str {
+    sha256_prefix(req, default_prefix_message_count(req))
+}
+
+priv fn is_pin_expired(expires_at_ns: u64, now_ns: u64) -> bool {
+    expires_at_ns > 0u64 && now_ns >= expires_at_ns
+}
+
+/// Creates a new bounded [[PrefixCache]] with exact LRU capacity `max_entries` and optional TTL.
+/// Passing `ttl_ns == 0` disables time-based expiry.
+pub fn PrefixCache.new(max_entries: u64, ttl_ns: u64) -> PrefixCache fails { PrefixError } {
+    if max_entries == 0u64 {
+        fail .InvalidCapacity
+    }
+    let lru = cache.Lru.new<str, PrefixPin>(max_entries) catch {
+        _ => fail .InvalidCapacity,
+    }
+    PrefixCache {
+        lru,
+        ttl_ns,
+        hits: 0u64,
+        misses: 0u64,
+        pins: 0u64,
+        updates: 0u64,
+        evictions: 0u64,
+        expirations: 0u64,
+        invalidations: 0u64,
+    }
+}
+
+/// Returns the number of currently stored entries (including any un-pruned expired entries).
+pub fn PrefixCache.len(c: PrefixCache) -> u64 { c.lru.len() }
+
+/// Returns `true` when the cache holds zero entries.
+pub fn PrefixCache.is_empty(c: PrefixCache) -> bool { c.lru.is_empty() }
+
+/// Returns the configured maximum LRU entry count.
+pub fn PrefixCache.capacity(c: PrefixCache) -> u64 { c.lru.capacity() }
+
+/// Returns stored prefix hashes ordered from most-recently-used to least-recently-used.
+pub fn PrefixCache.keys_mru(c: PrefixCache) -> Vec<str> { c.lru.keys_mru() }
+
+/// Returns a deterministic snapshot of cache counters.
+pub fn PrefixCache.stats(c: PrefixCache) -> PrefixCacheStats {
+    PrefixCacheStats {
+        entries: c.lru.len(),
+        capacity: c.lru.capacity(),
+        hits: c.hits,
+        misses: c.misses,
+        pins: c.pins,
+        updates: c.updates,
+        evictions: c.evictions,
+        expirations: c.expirations,
+        invalidations: c.invalidations,
+    }
+}
+
+/// Pins `prefix_hash` to `(provider, session_id)` at monotonic timestamp `now_ns`.
+/// Returns the evicted LRU [[PrefixPin]] if capacity forced eviction, or `None` otherwise.
+pub fn PrefixCache.pin(
+    mut c: PrefixCache,
+    prefix_hash: str,
+    provider: str,
+    session_id: str,
+    now_ns: u64,
+) -> Option<PrefixPin> fails { PrefixError } {
+    if prefix_hash.trim().is_empty() { fail .EmptyPrefixHash }
+    if provider.trim().is_empty() { fail .EmptyProvider }
+    let expires_at_ns: u64 = if c.ttl_ns == 0u64 {
+        0u64
+    } else {
+        std.u64.saturating_add(now_ns, c.ttl_ns)
+    }
+    let existing_hits: u64 = match c.lru.peek_view(prefix_hash) {
+        .Some(v) => if is_pin_expired(v.expires_at_ns, now_ns) { 0u64 } else { v.hit_count },
+        .None => 0u64,
+    }
+    let entry = PrefixPin {
+        prefix_hash: prefix_hash.clone(),
+        provider: provider.clone(),
+        session_id: session_id.clone(),
+        pinned_at_ns: now_ns,
+        last_hit_at_ns: now_ns,
+        expires_at_ns,
+        hit_count: existing_hits,
+    }
+    let evicted_before: u64 = c.lru.stats().evicted_capacity
+    let displaced = c.lru.push(prefix_hash.clone(), move entry)
+    let evicted_after: u64 = c.lru.stats().evicted_capacity
+    if evicted_after > evicted_before {
+        c.pins = c.pins + 1u64
+        c.evictions = c.evictions + (evicted_after - evicted_before)
+        return match move displaced {
+            .Some((_, old_pin)) => .Some(move old_pin),
+            .None => .None,
+        }
+    }
+    if displaced.is_some() {
+        c.updates = c.updates + 1u64
+    } else {
+        c.pins = c.pins + 1u64
+    }
+    .None
+}
+
+/// Computes the canonical prefix hash for `req` and pins it to `(provider, session_id)`.
+/// Returns `(prefix_hash, evicted_pin)`.
+pub fn PrefixCache.pin_request(
+    mut c: PrefixCache,
+    req: bloodpool.model.ChatRequest,
+    provider: str,
+    session_id: str,
+    now_ns: u64,
+) -> (str, Option<PrefixPin>) fails { PrefixError } {
+    let hash: str = sha256_request_prefix(req)
+    let evicted = c.pin(hash.clone(), provider, session_id, now_ns)?
+    (hash, move evicted)
+}
+
+/// Looks up `prefix_hash` at `now_ns`, promoting live entries to MRU and pruning expired ones.
+pub fn PrefixCache.lookup(
+    mut c: PrefixCache,
+    prefix_hash: str,
+    now_ns: u64,
+) -> Option<PrefixPin> {
+    let expired: bool = match c.lru.peek_view(prefix_hash) {
+        .Some(v) => is_pin_expired(v.expires_at_ns, now_ns),
+        .None => {
+            c.misses = c.misses + 1u64
+            return .None
+        },
+    }
+    if expired {
+        let _ = c.lru.remove(prefix_hash)
+        c.expirations = c.expirations + 1u64
+        c.misses = c.misses + 1u64
+        return .None
+    }
+    let found = c.lru.with_get_mut(prefix_hash, |mut pin| {
+        pin.hit_count = pin.hit_count + 1u64
+        pin.last_hit_at_ns = now_ns
+        pin.clone()
+    })
+    if found.is_some() {
+        c.hits = c.hits + 1u64
+    } else {
+        c.misses = c.misses + 1u64
+    }
+    found
+}
+
+/// Looks up the canonical prefix pin for `req` at monotonic timestamp `now_ns`.
+pub fn PrefixCache.lookup_request(
+    mut c: PrefixCache,
+    req: bloodpool.model.ChatRequest,
+    now_ns: u64,
+) -> Option<PrefixPin> {
+    let hash: str = sha256_request_prefix(req)
+    c.lookup(hash, now_ns)
+}
+
+/// Explicitly removes a single pinned entry by `prefix_hash`.
+pub fn PrefixCache.invalidate(mut c: PrefixCache, prefix_hash: str) -> Option<PrefixPin> {
+    let removed = c.lru.remove(prefix_hash)
+    if removed.is_some() {
+        c.invalidations = c.invalidations + 1u64
+    }
+    removed
+}
+
+/// Removes all pinned entries targeting `provider`, returning the count removed.
+pub fn PrefixCache.invalidate_provider(mut c: PrefixCache, provider: str) -> u64 {
+    let keys: Vec<str> = c.lru.keys_mru()
+    let removed: u64 = 0u64
+    for k in keys {
+        let matches: bool = match c.lru.peek_view(k) {
+            .Some(v) => v.provider == provider,
+            .None => false,
+        }
+        if matches && c.lru.remove(k).is_some() {
+            removed = removed + 1u64
+            c.invalidations = c.invalidations + 1u64
+        }
+    }
+    removed
+}
+
+/// Evicts all entries whose TTL has elapsed as of `now_ns`, returning the count evicted.
+pub fn PrefixCache.evict_expired(mut c: PrefixCache, now_ns: u64) -> u64 {
+    if c.ttl_ns == 0u64 { return 0u64 }
+    let keys: Vec<str> = c.lru.keys_mru()
+    let evicted: u64 = 0u64
+    for k in keys {
+        let expired: bool = match c.lru.peek_view(k) {
+            .Some(v) => is_pin_expired(v.expires_at_ns, now_ns),
+            .None => false,
+        }
+        if expired && c.lru.remove(k).is_some() {
+            evicted = evicted + 1u64
+            c.expirations = c.expirations + 1u64
+        }
+    }
+    evicted
+}
+
+/// Removes all pinned entries without resetting cumulative counters.
+pub fn PrefixCache.clear(mut c: PrefixCache) {
+    c.lru.clear()
+}

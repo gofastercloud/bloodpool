@@ -1,0 +1,321 @@
+/// Deterministic unit and regression tests for `bloodpool.pool`.
+/// Zero wall-clock sleeps, zero `pub` items, and direct top-level assertions in every test block.
+namespace bloodpool.pool
+
+fn sample_request(req_id: str, model: str, sys: Option<str>, tools: Vec<bloodpool.model.ToolDefinition>, messages: Vec<bloodpool.model.Message>) -> bloodpool.model.ChatRequest {
+    bloodpool.model.ChatRequest {
+        request_id: req_id.clone(), model: model.clone(), messages: messages.clone(),
+        system_prompt: sys.clone(), tools: tools.clone(),
+        priority: .Normal,
+        policy: bloodpool.model.ZdrPolicy.default(),
+    }
+}
+
+test "sha256 hex matches standard RFC vectors and canonical prefix normalisation" {
+    assert(sha256_hex(std.bytes.of_str("").view_of()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assert(sha256_hex(std.bytes.of_str("abc").view_of()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    let t_a = bloodpool.model.ToolDefinition { name: "alpha", description: "first", parameters_json: "{}" }
+    let t_b = bloodpool.model.ToolDefinition { name: "beta", description: "second", parameters_json: "{}" }
+    let msg_u1 = bloodpool.model.Message { role: .User, content: "hello" }
+    let msg_u2 = bloodpool.model.Message { role: .User, content: "different final turn" }
+    let r1 = sample_request("r1", "m1", .Some("  line1\r\nline2  "), [t_b.clone(), t_a.clone()], [msg_u1.clone()])
+    let r2 = sample_request("r2", "m1", .Some("line1\nline2"), [t_a.clone(), t_b.clone()], [msg_u2.clone()])
+    let r3 = sample_request("r3", "m1", .Some("line1\nline3"), [t_a.clone(), t_b.clone()], [msg_u1.clone()])
+    let h1: str = sha256_request_prefix(r1)
+    let h2: str = sha256_request_prefix(r2)
+    let h3: str = sha256_request_prefix(r3)
+    assert(h1.len() == 64u64)
+    assert(h1 == h2)
+    assert(h1 != h3)
+    // Length-prefixed domain framing prevents boundary-shift collisions.
+    let c1 = sample_request("c1", "ab", .Some("c"), Vec.new<bloodpool.model.ToolDefinition>(), Vec.new<bloodpool.model.Message>())
+    let c2 = sample_request("c2", "a", .Some("bc"), Vec.new<bloodpool.model.ToolDefinition>(), Vec.new<bloodpool.model.Message>())
+    assert(sha256_request_prefix(c1) != sha256_request_prefix(c2))
+}
+
+test "prefix hash includes prior conversation turns and excludes final turn" {
+    let sys: Option<str> = .Some("system instructions")
+    let tools: Vec<bloodpool.model.ToolDefinition> = Vec.new<bloodpool.model.ToolDefinition>()
+    let m0 = bloodpool.model.Message { role: .User, content: "turn 1" }
+    let m1 = bloodpool.model.Message { role: .Assistant, content: "reply 1" }
+    let r1 = sample_request("r1", "m1", sys.clone(), tools.clone(), [m0.clone(), m1.clone(), bloodpool.model.Message { role: .User, content: "qA" }])
+    let r2 = sample_request("r2", "m1", sys.clone(), tools.clone(), [m0.clone(), m1.clone(), bloodpool.model.Message { role: .User, content: "qB" }])
+    let r3 = sample_request("r3", "m1", sys.clone(), tools.clone(), [m0.clone(), bloodpool.model.Message { role: .Assistant, content: "other" }, bloodpool.model.Message { role: .User, content: "qA" }])
+    assert(sha256_request_prefix(r1) == sha256_request_prefix(r2))
+    assert(sha256_request_prefix(r1) != sha256_request_prefix(r3))
+    assert(sha256_prefix(r1, 3u64) != sha256_prefix(r2, 3u64))
+}
+
+test "prefix cache enforces exact LRU eviction and updates counters" {
+    let cache_err: bool = try {
+        let _ = PrefixCache.new(0u64, 0u64)?
+        false
+    } catch {
+        PrefixError.InvalidCapacity => true,
+        _ => false,
+    }
+    assert(cache_err)
+
+    let pc = PrefixCache.new(2u64, 1_000u64)?
+    assert(pc.is_empty())
+    assert(pc.capacity() == 2u64)
+    assert(pc.pin("hash-a", "prov-a", "s1", 10u64)?.is_none())
+    assert(pc.pin("hash-b", "prov-b", "s2", 20u64)?.is_none())
+    // Touch hash-a so hash-b becomes least-recently-used.
+    let hit_a = pc.lookup("hash-a", 30u64)
+    assert(hit_a is .Some(pa) && pa.provider == "prov-a" && pa.hit_count == 1u64)
+    // Inserting hash-c must evict hash-b, keeping hash-a and hash-c.
+    let evicted = pc.pin("hash-c", "prov-c", "s3", 40u64)?
+    assert(evicted is .Some(ev) && ev.prefix_hash == "hash-b")
+    assert(pc.len() == 2u64)
+    assert(pc.lookup("hash-b", 50u64).is_none())
+    let mru: Vec<str> = pc.keys_mru()
+    assert(mru.len() == 2u64 && mru[0] == "hash-c" && mru[1] == "hash-a")
+    // Re-pinning an existing key updates in place without evicting.
+    assert(pc.pin("hash-a", "prov-a2", "s4", 60u64)?.is_none())
+    let st: PrefixCacheStats = pc.stats()
+    assert(st.pins == 3u64 && st.updates == 1u64 && st.evictions == 1u64 && st.hits == 1u64 && st.misses == 1u64)
+}
+
+test "prefix cache TTL expiry, invalidation, and validation errors" {
+    let pc = PrefixCache.new(4u64, 100u64)?
+    let empty_h: bool = try {
+        let _ = pc.pin("  ", "prov-a", "s1", 1u64)?
+        false
+    } catch { PrefixError.EmptyPrefixHash => true, _ => false }
+    assert(empty_h)
+    let empty_p: bool = try {
+        let _ = pc.pin("h1", "", "s1", 1u64)?
+        false
+    } catch { PrefixError.EmptyProvider => true, _ => false }
+    assert(empty_p)
+
+    let _ = pc.pin("h1", "prov-a", "s1", 10u64)?
+    let _ = pc.pin("h2", "prov-a", "s2", 50u64)?
+    let _ = pc.pin("h3", "prov-b", "s3", 200u64)?
+    assert(pc.lookup("h1", 110u64).is_none())
+    assert(pc.evict_expired(160u64) == 1u64)
+    assert(pc.len() == 1u64)
+    assert(pc.invalidate_provider("prov-b") == 1u64)
+    assert(pc.is_empty())
+    let st: PrefixCacheStats = pc.stats()
+    assert(st.expirations == 2u64 && st.invalidations == 1u64)
+
+    let req = sample_request("p1", "m1", .Some("pin sys"), Vec.new<bloodpool.model.ToolDefinition>(), [bloodpool.model.Message { role: .User, content: "turn" }])
+    let (pinned_hash, ev) = pc.pin_request(req, "prov-c", "s9", 210u64)?
+    assert(ev.is_none() && pinned_hash.len() == 64u64)
+    let found = pc.lookup_request(req, 220u64)
+    assert(found is .Some(fp) && fp.provider == "prov-c" && fp.session_id == "s9")
+    assert(pc.invalidate(pinned_hash).is_some())
+    assert(pc.lookup_request(req, 230u64).is_none())
+}
+
+test "warm session pool reuses sessions and tracks warm-hit counters" {
+    let cfg = SessionPoolConfig {
+        max_total_sessions: 4u64, max_sessions_per_provider: 2u64, min_idle_per_provider: 0u64,
+        idle_ttl_ns: 1_000u64, max_lifetime_ns: 5_000u64, prefix_cache_capacity: 8u64,
+        prefix_cache_ttl_ns: 1_000u64, degraded_threshold: 1u64, unhealthy_threshold: 2u64, recovery_threshold: 2u64,
+    }
+    let sp = SessionPool.new(cfg)?
+    sp.register_provider("alpha", 2u64)?
+    sp.register_provider("beta", 2u64)?
+
+    let l1 = sp.acquire("alpha", .Some("pfx-1"), 100u64)?
+    assert(!l1.is_warm() && !l1.is_prefix_hit())
+    let first_id: str = l1.session_id().to_owned()
+    sp.release(move l1, true, 120u64)
+
+    let l2 = sp.acquire("alpha", .Some("pfx-1"), 150u64)?
+    assert(l2.is_warm() && l2.is_prefix_hit())
+    assert(l2.session_id() == first_id)
+    assert(l2.session().reuse_count == 1u64)
+    sp.release(move l2, true, 160u64)
+
+    let st: SessionPoolStats = sp.stats()
+    assert(st.warm_hits == 1u64 && st.cold_misses == 1u64)
+    assert(st.prefix_hits == 1u64 && st.prefix_misses == 1u64)
+    let pst = sp.provider_stats("alpha")
+    assert(pst is .Some(ps) && ps.idle == 1u64 && ps.in_use == 0u64 && ps.warm_hits == 1u64)
+}
+
+test "per-provider concurrency caps isolate providers and reject overflow" {
+    let cfg = SessionPoolConfig {
+        max_total_sessions: 4u64, max_sessions_per_provider: 2u64, min_idle_per_provider: 0u64,
+        idle_ttl_ns: 0u64, max_lifetime_ns: 0u64, prefix_cache_capacity: 8u64,
+        prefix_cache_ttl_ns: 0u64, degraded_threshold: 1u64, unhealthy_threshold: 3u64, recovery_threshold: 2u64,
+    }
+    let sp = SessionPool.new(cfg)?
+    sp.register_provider("capped", 1u64)?
+    sp.register_provider("peer", 2u64)?
+
+    let dup: bool = try { sp.register_provider("capped", 1u64)?; false } catch { SessionPoolError.DuplicateProvider => true, _ => false }
+    assert(dup)
+
+    let l_cap = sp.acquire("capped", .None, 10u64)?
+    let rejected: bool = try {
+        let extra = sp.acquire("capped", .None, 11u64)?
+        sp.release(move extra, true, 12u64)
+        false
+    } catch { SessionPoolError.ConcurrencyLimitReached => true, _ => false }
+    assert(rejected)
+
+    // Sibling provider remains usable while capped provider is saturated.
+    let peer_ok: bool = try {
+        let l_peer1 = sp.acquire("peer", .None, 13u64)?
+        let l_peer2 = sp.acquire("peer", .None, 14u64) catch {
+            e => { sp.release(move l_peer1, true, 15u64); fail e }
+        }
+        sp.release(move l_peer2, true, 15u64)
+        sp.release(move l_peer1, true, 16u64)
+        true
+    } catch { _ => false }
+    sp.release(move l_cap, true, 17u64)
+    assert(peer_ok)
+
+    let pst = sp.provider_stats("capped")
+    assert(pst is .Some(ps) && ps.rejected_concurrency == 1u64 && ps.idle == 1u64)
+}
+
+test "un-draining from Unhealthy keeps Unhealthy until probes recover" {
+    let cfg = SessionPoolConfig {
+        max_total_sessions: 4u64, max_sessions_per_provider: 2u64, min_idle_per_provider: 0u64,
+        idle_ttl_ns: 1_000u64, max_lifetime_ns: 5_000u64, prefix_cache_capacity: 8u64,
+        prefix_cache_ttl_ns: 1_000u64, degraded_threshold: 1u64, unhealthy_threshold: 2u64, recovery_threshold: 2u64,
+    }
+    let sp = SessionPool.new(cfg)?
+    sp.register_provider("flaky", 2u64)?
+
+    assert(sp.record_probe("flaky", false, 50u64, 10u64)? == .Degraded)
+    assert(sp.record_probe("flaky", false, 75u64, 20u64)? == .Unhealthy)
+    // Drain while already Unhealthy.
+    assert(sp.set_draining("flaky", true)? == .Draining)
+    let drain_rej: bool = try {
+        let l = sp.acquire("flaky", .None, 25u64)?
+        sp.release(move l, true, 26u64)
+        false
+    } catch { SessionPoolError.ProviderDraining => true, _ => false }
+    assert(drain_rej)
+
+    // Un-draining MUST preserve Unhealthy rather than unconditionally forcing Healthy.
+    assert(sp.set_draining("flaky", false)? == .Unhealthy)
+    assert(sp.health_state("flaky") == .Some(.Unhealthy))
+    let unhealthy_rej: bool = try {
+        let l = sp.acquire("flaky", .None, 30u64)?
+        sp.release(move l, true, 31u64)
+        false
+    } catch { SessionPoolError.ProviderUnhealthy => true, _ => false }
+    assert(unhealthy_rej)
+
+    // One passing probe is below recovery_threshold (2), so provider stays Unhealthy.
+    assert(sp.record_probe("flaky", true, 12u64, 40u64)? == .Unhealthy)
+    // Second consecutive passing probe restores Healthy.
+    assert(sp.record_probe("flaky", true, 10u64, 50u64)? == .Healthy)
+    let recovered = sp.acquire("flaky", .None, 55u64)?
+    sp.release(move recovered, true, 60u64)
+}
+
+test "un-draining from Degraded and Healthy restores prior state and handles request affinity" {
+    let cfg = SessionPoolConfig {
+        max_total_sessions: 4u64, max_sessions_per_provider: 2u64, min_idle_per_provider: 0u64,
+        idle_ttl_ns: 1_000u64, max_lifetime_ns: 5_000u64, prefix_cache_capacity: 8u64,
+        prefix_cache_ttl_ns: 1_000u64, degraded_threshold: 1u64, unhealthy_threshold: 3u64, recovery_threshold: 2u64,
+    }
+    let sp = SessionPool.new(cfg)?
+    sp.register_provider("primary", 2u64)?
+    sp.register_provider("secondary", 2u64)?
+
+    // Degraded survives drain/un-drain cycle.
+    assert(sp.record_probe("primary", false, 80u64, 10u64)? == .Degraded)
+    assert(sp.set_draining("primary", true)? == .Draining)
+    assert(sp.set_draining("primary", false)? == .Degraded)
+    // Healthy survives drain/un-drain cycle.
+    assert(sp.set_draining("secondary", true)? == .Draining)
+    assert(sp.set_draining("secondary", false)? == .Healthy)
+
+    // Probe failing while draining updates base_health to Unhealthy after un-drain.
+    assert(sp.set_draining("primary", true)? == .Draining)
+    assert(sp.record_probe("primary", false, 90u64, 20u64)? == .Draining)
+    assert(sp.record_probe("primary", false, 95u64, 30u64)? == .Draining)
+    assert(sp.set_draining("primary", false)? == .Unhealthy)
+
+    // Request affinity pins to secondary and routes subsequent matching request there.
+    let req1 = sample_request("r1", "m1", .Some("shared sys"), Vec.new<bloodpool.model.ToolDefinition>(), [bloodpool.model.Message { role: .User, content: "q1" }])
+    let req2 = sample_request("r2", "m1", .Some("shared sys"), Vec.new<bloodpool.model.ToolDefinition>(), [bloodpool.model.Message { role: .User, content: "q2" }])
+    let l1 = sp.acquire_for_request(req1, "secondary", 40u64)?
+    assert(l1.provider() == "secondary")
+    sp.release(move l1, true, 50u64)
+
+    let l2 = sp.acquire_for_request(req2, "primary", 60u64)?
+    assert(l2.provider() == "secondary" && l2.is_warm() && l2.is_prefix_hit())
+    assert(sp.prefix_keys_mru().len() == 1u64)
+    sp.release(move l2, true, 70u64)
+}
+
+test "session expiry, unhealthy release discard, and close drain pool cleanly" {
+    let cfg = SessionPoolConfig {
+        max_total_sessions: 4u64, max_sessions_per_provider: 2u64, min_idle_per_provider: 0u64,
+        idle_ttl_ns: 100u64, max_lifetime_ns: 500u64, prefix_cache_capacity: 8u64,
+        prefix_cache_ttl_ns: 100u64, degraded_threshold: 1u64, unhealthy_threshold: 2u64, recovery_threshold: 1u64,
+    }
+    let sp = SessionPool.new(cfg)?
+    sp.register_provider("worker", 2u64)?
+
+    let l1 = sp.acquire("worker", .Some("pfx-exp"), 10u64)?
+    sp.release(move l1, true, 20u64)
+    assert(sp.evict_expired(125u64) == 2u64)
+    let st1: SessionPoolStats = sp.stats()
+    assert(st1.idle == 0u64 && st1.evicted_idle == 1u64)
+
+    // Unhealthy release invalidates session instead of returning to warm idle stack.
+    let l2 = sp.acquire("worker", .None, 200u64)?
+    sp.release(move l2, false, 210u64)
+    let st2: SessionPoolStats = sp.stats()
+    assert(st2.idle == 0u64 && st2.invalidated == 1u64)
+
+    let l3 = sp.acquire("worker", .Some("pfx-close"), 220u64)?
+    sp.release(move l3, true, 230u64)
+    assert(sp.close() == 1u64)
+    assert(sp.prefix_stats().entries == 0u64)
+    let closed_err: bool = try {
+        let l = sp.acquire("worker", .None, 240u64)?
+        sp.release(move l, true, 250u64)
+        false
+    } catch { SessionPoolError.PoolError { err: .Closed } => true, _ => false }
+    assert(closed_err)
+}
+
+test "register_from_config skips disabled providers and clamps concurrency" {
+    let sp_cfg = SessionPoolConfig {
+        max_total_sessions: 4u64, max_sessions_per_provider: 2u64, min_idle_per_provider: 0u64,
+        idle_ttl_ns: 0u64, max_lifetime_ns: 0u64, prefix_cache_capacity: 4u64,
+        prefix_cache_ttl_ns: 0u64, degraded_threshold: 1u64, unhealthy_threshold: 2u64, recovery_threshold: 1u64,
+    }
+    let p_on = bloodpool.model.ProviderProfile {
+        name: "live", kind: .Ollama, endpoint: "http://127.0.0.1:11434", command: "",
+        args: Vec.new<str>(), model: "local", cred_env: .None, headers: Map.new<str, str>(),
+        residency: .LocalOnly, zero_retention: true, no_training: true, priority: 0u64,
+        fallbacks: Vec.new<str>(), enabled: true,
+        rate_limit: bloodpool.model.RateLimitConfig { rpm: 60u64, tpm: 10000u64, max_concurrency: 10u64 },
+        timeouts: bloodpool.model.TimeoutConfig {},
+    }
+    let p_off = bloodpool.model.ProviderProfile {
+        name: "disabled", kind: .Ollama, endpoint: "http://127.0.0.1:11434", command: "",
+        args: Vec.new<str>(), model: "local", cred_env: .None, headers: Map.new<str, str>(),
+        residency: .LocalOnly, zero_retention: true, no_training: true, priority: 1u64,
+        fallbacks: Vec.new<str>(), enabled: false,
+        rate_limit: bloodpool.model.RateLimitConfig { rpm: 60u64, tpm: 10000u64, max_concurrency: 2u64 },
+        timeouts: bloodpool.model.TimeoutConfig {},
+    }
+    let gw_cfg = bloodpool.model.GatewayConfig {
+        socket_path: "", telltale_uds: .None, telltale_enabled: false,
+        default_policy: bloodpool.model.ZdrPolicy.local_only(),
+        allowed_hosts: ["127.0.0.1"], max_body_bytes: 1024u64, max_pool_sessions: 4u64,
+        providers: [p_on, p_off],
+    }
+    let sp = SessionPool.new(sp_cfg)?
+    sp.register_from_config(gw_cfg)?
+    assert(sp.health_state("live") == .Some(.Healthy))
+    assert(sp.health_state("disabled").is_none())
+    let live_st = sp.provider_stats("live")
+    assert(live_st is .Some(ls) && ls.max_concurrency == 2u64)
+}

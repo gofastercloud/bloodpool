@@ -1,0 +1,418 @@
+/// Warm session pool built on 1P `pkg/pool` (`pool.KeyedPool`) with canonical
+/// prefix-cache pinning, health probes, warm-hit counters, and per-provider concurrency caps.
+namespace bloodpool.pool
+
+/// Errors returned by [[SessionPool]] configuration, registration, and lease operations.
+@derive(Copy, Eq, Show)
+pub enum SessionPoolError {
+    InvalidConfig,
+    DuplicateProvider,
+    UnknownProvider,
+    ProviderUnhealthy,
+    ProviderDraining,
+    ConcurrencyLimitReached,
+    PoolError { err: pool.Error },
+    PrefixCacheError { err: PrefixError },
+}
+
+/// Configuration for [[SessionPool]] bounds, expirations, and probe thresholds.
+@derive(Copy, Eq, Show)
+pub struct SessionPoolConfig {
+    pub max_total_sessions: u64 = 64,
+    pub max_sessions_per_provider: u64 = 16,
+    pub min_idle_per_provider: u64 = 0,
+    pub idle_ttl_ns: u64 = 300_000_000_000,
+    pub max_lifetime_ns: u64 = 3_600_000_000_000,
+    pub prefix_cache_capacity: u64 = 512,
+    pub prefix_cache_ttl_ns: u64 = 300_000_000_000,
+    pub degraded_threshold: u64 = 1,
+    pub unhealthy_threshold: u64 = 3,
+    pub recovery_threshold: u64 = 2,
+}
+
+/// Metadata stored inside a pooled warm session slot.
+@derive(Eq, Show, std.Json)
+pub struct WarmSession {
+    pub session_id: str,
+    pub provider: str,
+    pub pinned_prefix_hash: Option<str>,
+    pub created_at_ns: u64,
+    pub last_used_at_ns: u64,
+    pub reuse_count: u64,
+}
+
+/// Linear checkout lease wrapping a [[WarmSession]] and its `pkg/pool` [[pool.KeyedTicket]].
+/// Must be consumed via [[SessionPool.release]].
+pub linear struct SessionLease {
+    priv session: WarmSession,
+    priv ticket: pool.KeyedTicket,
+    priv was_warm: bool,
+    priv prefix_hit: bool,
+}
+
+/// Borrows the leased [[WarmSession]] metadata.
+pub fn SessionLease.session(l: SessionLease) -> view WarmSession { l.session }
+/// Borrows the provider name owning this lease.
+pub fn SessionLease.provider(l: SessionLease) -> view str { l.session.provider }
+/// Borrows the deterministic session identifier.
+pub fn SessionLease.session_id(l: SessionLease) -> view str { l.session.session_id }
+/// Returns `true` when this lease reused an existing warm idle session.
+pub fn SessionLease.is_warm(l: SessionLease) -> bool { l.was_warm }
+/// Returns `true` when the requested prefix hash matched a live pin for this provider.
+pub fn SessionLease.is_prefix_hit(l: SessionLease) -> bool { l.prefix_hit }
+
+/// Snapshot of per-provider health, concurrency, and warm-hit counters.
+@derive(Eq, Show, std.Json)
+pub struct ProviderPoolStats {
+    pub provider: str,
+    pub health: bloodpool.model.HealthState,
+    pub draining: bool,
+    pub max_concurrency: u64,
+    pub in_use: u64,
+    pub idle: u64,
+    pub warm_hits: u64,
+    pub cold_misses: u64,
+    pub rejected_concurrency: u64,
+    pub rejected_unhealthy: u64,
+    pub rejected_draining: u64,
+    pub evicted_sessions: u64,
+    pub total_probes: u64,
+    pub failed_probes: u64,
+    pub consecutive_failures: u64,
+    pub consecutive_successes: u64,
+    pub last_probe_at_ns: u64,
+    pub last_probe_latency_ms: u64,
+}
+
+/// Aggregate snapshot across the warm session pool and its embedded prefix cache.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SessionPoolStats {
+    pub provider_count: u64,
+    pub idle: u64,
+    pub in_use: u64,
+    pub max_total_sessions: u64,
+    pub warm_hits: u64,
+    pub cold_misses: u64,
+    pub prefix_hits: u64,
+    pub prefix_misses: u64,
+    pub evicted_idle: u64,
+    pub evicted_lifetime: u64,
+    pub invalidated: u64,
+    pub rejected_full: u64,
+    pub prefix_cache: PrefixCacheStats,
+}
+
+priv struct ProviderState {
+    priv max_concurrency: u64,
+    /// Underlying probe-driven health (`Healthy`, `Degraded`, or `Unhealthy`); never `Draining`.
+    /// Stored separately from `draining` so un-draining restores the pre-drain health state.
+    priv base_health: bloodpool.model.HealthState,
+    priv draining: bool,
+    priv consecutive_failures: u64,
+    priv consecutive_successes: u64,
+    priv total_probes: u64,
+    priv failed_probes: u64,
+    priv last_probe_at_ns: u64,
+    priv last_probe_latency_ms: u64,
+    priv warm_hits: u64,
+    priv cold_misses: u64,
+    priv rejected_concurrency: u64,
+    priv rejected_unhealthy: u64,
+    priv rejected_draining: u64,
+    priv evicted_sessions: u64,
+}
+
+/// Bounded warm session pool with per-provider concurrency caps, health probes, and prefix pinning.
+pub struct SessionPool {
+    priv config: SessionPoolConfig,
+    priv inner: pool.KeyedPool<str, WarmSession>,
+    priv prefix_cache: PrefixCache,
+    priv providers: Map<str, ProviderState>,
+    priv next_session_seq: u64,
+    priv total_warm_hits: u64,
+    priv total_cold_misses: u64,
+    priv total_prefix_hits: u64,
+    priv total_prefix_misses: u64,
+}
+
+priv fn effective_health(st: ProviderState) -> bloodpool.model.HealthState {
+    if st.draining { .Draining } else { st.base_health }
+}
+
+priv fn clone_provider_state(st: ProviderState) -> ProviderState {
+    ProviderState {
+        max_concurrency: st.max_concurrency, base_health: st.base_health, draining: st.draining,
+        consecutive_failures: st.consecutive_failures, consecutive_successes: st.consecutive_successes,
+        total_probes: st.total_probes, failed_probes: st.failed_probes,
+        last_probe_at_ns: st.last_probe_at_ns, last_probe_latency_ms: st.last_probe_latency_ms,
+        warm_hits: st.warm_hits, cold_misses: st.cold_misses,
+        rejected_concurrency: st.rejected_concurrency, rejected_unhealthy: st.rejected_unhealthy,
+        rejected_draining: st.rejected_draining, evicted_sessions: st.evicted_sessions,
+    }
+}
+
+priv fn get_provider_state(p: SessionPool, provider: str) -> ProviderState fails { SessionPoolError } {
+    let .Some(st) = p.providers.get_view(provider) else { fail .UnknownProvider }
+    clone_provider_state(st)
+}
+
+priv fn validate_pool_config(cfg: SessionPoolConfig) fails { SessionPoolError } {
+    if cfg.max_total_sessions == 0u64 || cfg.max_sessions_per_provider == 0u64 { fail .InvalidConfig }
+    if cfg.max_sessions_per_provider > cfg.max_total_sessions { fail .InvalidConfig }
+    if cfg.min_idle_per_provider > cfg.max_sessions_per_provider { fail .InvalidConfig }
+    if cfg.prefix_cache_capacity == 0u64 { fail .InvalidConfig }
+    if cfg.degraded_threshold == 0u64 || cfg.unhealthy_threshold == 0u64 || cfg.recovery_threshold == 0u64 { fail .InvalidConfig }
+    if cfg.degraded_threshold > cfg.unhealthy_threshold { fail .InvalidConfig }
+}
+
+/// Creates a new empty [[SessionPool]] backed by `pkg/pool` [[pool.KeyedPool]] and [[PrefixCache]].
+pub fn SessionPool.new(config: SessionPoolConfig) -> SessionPool fails { SessionPoolError } {
+    validate_pool_config(config)?
+    let pool_cfg = pool.Config {
+        max_size: config.max_total_sessions, min_idle: config.min_idle_per_provider,
+        idle_ttl_ns: config.idle_ttl_ns, max_lifetime_ns: config.max_lifetime_ns, max_keys: 0u64,
+    }
+    let inner = pool.KeyedPool.new<str, WarmSession>(pool_cfg, config.max_sessions_per_provider) catch {
+        e => fail .PoolError { err: e },
+    }
+    let prefix_cache = PrefixCache.new(config.prefix_cache_capacity, config.prefix_cache_ttl_ns) catch {
+        e => fail .PrefixCacheError { err: e },
+    }
+    SessionPool {
+        config, inner, prefix_cache, providers: Map.new<str, ProviderState>(), next_session_seq: 1u64,
+        total_warm_hits: 0u64, total_cold_misses: 0u64, total_prefix_hits: 0u64, total_prefix_misses: 0u64,
+    }
+}
+
+/// Registers a provider with an explicit per-provider concurrency cap.
+pub fn SessionPool.register_provider(mut p: SessionPool, provider: str, max_concurrency: u64) fails { SessionPoolError } {
+    if provider.trim().is_empty() || max_concurrency == 0u64 || max_concurrency > p.config.max_sessions_per_provider {
+        fail .InvalidConfig
+    }
+    if p.providers.contains(provider) { fail .DuplicateProvider }
+    p.providers.insert(provider.clone(), ProviderState {
+        max_concurrency, base_health: .Healthy, draining: false,
+        consecutive_failures: 0u64, consecutive_successes: 0u64, total_probes: 0u64, failed_probes: 0u64,
+        last_probe_at_ns: 0u64, last_probe_latency_ms: 0u64, warm_hits: 0u64, cold_misses: 0u64,
+        rejected_concurrency: 0u64, rejected_unhealthy: 0u64, rejected_draining: 0u64, evicted_sessions: 0u64,
+    })
+}
+
+/// Registers all enabled providers from a validated [[bloodpool.model.GatewayConfig]].
+pub fn SessionPool.register_from_config(mut p: SessionPool, cfg: bloodpool.model.GatewayConfig) fails { SessionPoolError } {
+    for prof in cfg.providers {
+        if !prof.enabled { continue }
+        let cap: u64 = if prof.rate_limit.max_concurrency < p.config.max_sessions_per_provider {
+            prof.rate_limit.max_concurrency
+        } else {
+            p.config.max_sessions_per_provider
+        }
+        p.register_provider(prof.name, cap)?
+    }
+}
+
+priv fn check_prefix_hit(mut p: SessionPool, provider: str, prefix_hash: Option<str>, now_ns: u64) -> bool {
+    let .Some(ph) = prefix_hash else { return false }
+    if ph.trim().is_empty() { return false }
+    let hit: bool = match p.prefix_cache.lookup(ph, now_ns) {
+        .Some(pin) => pin.provider == provider,
+        .None => false,
+    }
+    if hit { p.total_prefix_hits = p.total_prefix_hits + 1u64 } else { p.total_prefix_misses = p.total_prefix_misses + 1u64 }
+    hit
+}
+
+priv fn pin_session_prefix(mut p: SessionPool, provider: str, session_id: str, prefix_hash: Option<str>, now_ns: u64) {
+    let .Some(ph) = prefix_hash else { return }
+    if ph.trim().is_empty() { return }
+    let _ = p.prefix_cache.pin(ph, provider, session_id, now_ns) catch { _ => .None }
+}
+
+/// Acquires a warm or freshly created session lease for `provider` at monotonic time `now_ns`.
+/// Enforces drain state, probe health, per-provider concurrency cap, and `pkg/pool` bounds.
+pub fn SessionPool.acquire(
+    mut p: SessionPool,
+    provider: str,
+    prefix_hash: Option<str>,
+    now_ns: u64,
+) -> SessionLease fails { SessionPoolError } {
+    let st: ProviderState = get_provider_state(p, provider)?
+    if st.draining {
+        st.rejected_draining = st.rejected_draining + 1u64
+        p.providers.insert(provider.clone(), st)
+        fail .ProviderDraining
+    }
+    if st.base_health == .Unhealthy {
+        st.rejected_unhealthy = st.rejected_unhealthy + 1u64
+        p.providers.insert(provider.clone(), st)
+        fail .ProviderUnhealthy
+    }
+    if p.inner.key_in_use(provider) >= st.max_concurrency {
+        st.rejected_concurrency = st.rejected_concurrency + 1u64
+        p.providers.insert(provider.clone(), st)
+        fail .ConcurrencyLimitReached
+    }
+    let outcome = p.inner.acquire(provider, now_ns) catch { e => fail .PoolError { err: e } }
+    match move outcome {
+        .Reused { value, ticket } => {
+            st.warm_hits = st.warm_hits + 1u64
+            p.total_warm_hits = p.total_warm_hits + 1u64
+            p.providers.insert(provider.clone(), st)
+            let ph_hit: bool = check_prefix_hit(mut p, provider, prefix_hash, now_ns)
+            let updated = WarmSession {
+                session_id: value.session_id, provider: value.provider,
+                pinned_prefix_hash: if prefix_hash.is_some() { prefix_hash.clone() } else { value.pinned_prefix_hash },
+                created_at_ns: value.created_at_ns, last_used_at_ns: now_ns, reuse_count: value.reuse_count + 1u64,
+            }
+            pin_session_prefix(mut p, provider, updated.session_id, prefix_hash, now_ns)
+            SessionLease { session: updated, ticket: move ticket, was_warm: true, prefix_hit: ph_hit }
+        },
+        .Create { ticket } => {
+            st.cold_misses = st.cold_misses + 1u64
+            p.total_cold_misses = p.total_cold_misses + 1u64
+            p.providers.insert(provider.clone(), st)
+            let seq: u64 = p.next_session_seq
+            p.next_session_seq = seq + 1u64
+            let session_id: str = "sess-${provider}-${seq}"
+            let ph_hit: bool = check_prefix_hit(mut p, provider, prefix_hash, now_ns)
+            pin_session_prefix(mut p, provider, session_id, prefix_hash, now_ns)
+            let fresh = WarmSession {
+                session_id, provider: provider.clone(), pinned_prefix_hash: prefix_hash.clone(),
+                created_at_ns: now_ns, last_used_at_ns: now_ns, reuse_count: 0u64,
+            }
+            SessionLease { session: fresh, ticket: move ticket, was_warm: false, prefix_hit: ph_hit }
+        },
+    }
+}
+
+priv fn can_accept_affinity(p: SessionPool, provider: str) -> bool {
+    let .Some(st) = p.providers.get_view(provider) else { return false }
+    !st.draining && st.base_health != .Unhealthy && p.inner.key_in_use(provider) < st.max_concurrency
+}
+
+/// Computes the canonical prefix SHA-256 hash for `req`, prefers the pinned warm provider when
+/// healthy and under its concurrency cap, and otherwise acquires from `preferred_provider`.
+pub fn SessionPool.acquire_for_request(
+    mut p: SessionPool,
+    req: bloodpool.model.ChatRequest,
+    preferred_provider: str,
+    now_ns: u64,
+) -> SessionLease fails { SessionPoolError } {
+    let prefix_hash: str = sha256_request_prefix(req)
+    let target: str = preferred_provider.clone()
+    if p.prefix_cache.lookup(prefix_hash, now_ns) is .Some(pin) && can_accept_affinity(p, pin.provider) {
+        target = pin.provider
+    }
+    p.acquire(target, .Some(prefix_hash), now_ns)?
+}
+
+/// Consumes `lease` and returns its session to the warm pool if `healthy`, or discards it.
+pub fn SessionPool.release(mut p: SessionPool, move lease: SessionLease, healthy: bool, now_ns: u64) {
+    let SessionLease { session, ticket, .. } = move lease
+    let prov: str = session.provider.clone()
+    if p.inner.release_if_healthy(move ticket, move session, healthy, now_ns).is_some() {
+        if p.providers.get_view(prov) is .Some(st) {
+            let next: ProviderState = clone_provider_state(st)
+            next.evicted_sessions = next.evicted_sessions + 1u64
+            p.providers.insert(prov, next)
+        }
+    }
+}
+
+/// Records a deterministic health probe outcome for `provider` and returns its effective state.
+/// When a provider is draining, `base_health` is still updated so un-draining reflects reality.
+pub fn SessionPool.record_probe(
+    mut p: SessionPool,
+    provider: str,
+    ok: bool,
+    latency_ms: u64,
+    now_ns: u64,
+) -> bloodpool.model.HealthState fails { SessionPoolError } {
+    let st: ProviderState = get_provider_state(p, provider)?
+    st.total_probes = st.total_probes + 1u64
+    st.last_probe_at_ns = now_ns
+    st.last_probe_latency_ms = latency_ms
+    if ok {
+        st.consecutive_failures = 0u64
+        st.consecutive_successes = st.consecutive_successes + 1u64
+        if st.consecutive_successes >= p.config.recovery_threshold { st.base_health = .Healthy }
+    } else {
+        st.failed_probes = st.failed_probes + 1u64
+        st.consecutive_successes = 0u64
+        st.consecutive_failures = st.consecutive_failures + 1u64
+        if st.consecutive_failures >= p.config.unhealthy_threshold {
+            st.base_health = .Unhealthy
+        } else if st.consecutive_failures >= p.config.degraded_threshold {
+            st.base_health = .Degraded
+        }
+    }
+    let eff: bloodpool.model.HealthState = effective_health(st)
+    p.providers.insert(provider.clone(), st)
+    if !ok && eff == .Unhealthy { let _ = p.prefix_cache.invalidate_provider(provider) }
+    eff
+}
+
+/// Toggles drain mode for `provider` without discarding its underlying `base_health` state.
+/// Un-draining (`draining == false`) restores `base_health` (`Healthy`, `Degraded`, or `Unhealthy`)
+/// rather than unconditionally forcing `.Healthy`; recovery requires [[SessionPool.record_probe]].
+pub fn SessionPool.set_draining(
+    mut p: SessionPool,
+    provider: str,
+    draining: bool,
+) -> bloodpool.model.HealthState fails { SessionPoolError } {
+    let st: ProviderState = get_provider_state(p, provider)?
+    st.draining = draining
+    let eff: bloodpool.model.HealthState = effective_health(st)
+    p.providers.insert(provider.clone(), st)
+    if draining { let _ = p.prefix_cache.invalidate_provider(provider) }
+    eff
+}
+
+/// Returns the current effective [[bloodpool.model.HealthState]] for `provider`, if registered.
+pub fn SessionPool.health_state(p: SessionPool, provider: str) -> Option<bloodpool.model.HealthState> {
+    let .Some(st) = p.providers.get_view(provider) else { return .None }
+    .Some(effective_health(st))
+}
+
+/// Returns a deterministic snapshot of the embedded [[PrefixCache]].
+pub fn SessionPool.prefix_stats(p: SessionPool) -> PrefixCacheStats { p.prefix_cache.stats() }
+/// Returns the MRU-ordered keys currently pinned in the embedded [[PrefixCache]].
+pub fn SessionPool.prefix_keys_mru(p: SessionPool) -> Vec<str> { p.prefix_cache.keys_mru() }
+
+/// Returns per-provider statistics and health state, if registered.
+pub fn SessionPool.provider_stats(p: SessionPool, provider: str) -> Option<ProviderPoolStats> {
+    let .Some(st) = p.providers.get_view(provider) else { return .None }
+    .Some(ProviderPoolStats {
+        provider: provider.clone(), health: effective_health(st), draining: st.draining,
+        max_concurrency: st.max_concurrency, in_use: p.inner.key_in_use(provider), idle: p.inner.key_idle(provider),
+        warm_hits: st.warm_hits, cold_misses: st.cold_misses, rejected_concurrency: st.rejected_concurrency,
+        rejected_unhealthy: st.rejected_unhealthy, rejected_draining: st.rejected_draining,
+        evicted_sessions: st.evicted_sessions, total_probes: st.total_probes, failed_probes: st.failed_probes,
+        consecutive_failures: st.consecutive_failures, consecutive_successes: st.consecutive_successes,
+        last_probe_at_ns: st.last_probe_at_ns, last_probe_latency_ms: st.last_probe_latency_ms,
+    })
+}
+
+/// Returns aggregate counters across all providers and the embedded [[PrefixCache]].
+pub fn SessionPool.stats(p: SessionPool) -> SessionPoolStats {
+    let ps: pool.Stats = p.inner.stats()
+    SessionPoolStats {
+        provider_count: p.providers.len(), idle: ps.idle, in_use: ps.in_use, max_total_sessions: ps.max_size,
+        warm_hits: p.total_warm_hits, cold_misses: p.total_cold_misses,
+        prefix_hits: p.total_prefix_hits, prefix_misses: p.total_prefix_misses,
+        evicted_idle: ps.evicted_idle, evicted_lifetime: ps.evicted_lifetime,
+        invalidated: ps.invalidated, rejected_full: ps.rejected_full, prefix_cache: p.prefix_cache.stats(),
+    }
+}
+
+/// Evicts expired warm sessions and expired prefix pins as of monotonic timestamp `now_ns`.
+pub fn SessionPool.evict_expired(mut p: SessionPool, now_ns: u64) -> u64 {
+    p.inner.evict_expired(now_ns).len() + p.prefix_cache.evict_expired(now_ns)
+}
+
+/// Closes the underlying `pkg/pool` pool and clears pinned prefixes, returning evicted session count.
+pub fn SessionPool.close(mut p: SessionPool) -> u64 {
+    let closed_sessions = p.inner.close()
+    p.prefix_cache.clear()
+    closed_sessions.len()
+}
