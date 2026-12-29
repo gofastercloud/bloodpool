@@ -1,0 +1,467 @@
+/// Hardened `0700` Unix domain socket gateway daemon for BloodPool.
+/// Enforces peer UID auth (`SO_PEERCRED` / `getpeereid`), bounded HTTP parsing via 1P `pkg/http`,
+/// JSON-RPC 2.0 validation via 1P `pkg/jsonrpc`, per-client budget & loop circuit breakers,
+/// Layer-1 DLP redaction, and optional native Telltale telemetry emission.
+namespace bloodpool.server
+
+pub const PATH_CHAT_COMPLETIONS: str = "/v1/chat/completions"
+pub const PATH_ACP: str = "/v1/acp"; pub const PATH_STATUS: str = "/v1/status"; pub const PATH_HEALTH: str = "/v1/health"
+pub const REQUIRED_SOCKET_MODE: u32 = 384u32; pub const REQUIRED_DIR_MODE_U32: u32 = 448u32
+pub const DEFAULT_MAX_BODY_BYTES: u64 = 4_194_304u64; pub const DEFAULT_MAX_HEAD_BYTES: u64 = http.MAX_HEAD
+pub const DEFAULT_MAX_HEADERS: u64 = http.MAX_HEADERS; pub const DEFAULT_MAX_CLIENTS: u64 = 256u64
+pub const DEFAULT_BACKLOG: i32 = 64i32; pub const DEFAULT_BUDGET_WINDOW_NS: u64 = 60_000_000_000u64
+pub const DEFAULT_CLIENT_MAX_REQUESTS: u64 = 60u64; pub const DEFAULT_CLIENT_MAX_TOKENS: u64 = 200_000u64
+pub const DEFAULT_CLIENT_MAX_COST_MICROS: u64 = 5_000_000u64; pub const DEFAULT_LOOP_MAX_REPEATS: u64 = 3u64
+pub const DEFAULT_LOOP_WINDOW_NS: u64 = 30_000_000_000u64; pub const DEFAULT_LOOP_COOLDOWN_NS: u64 = 30_000_000_000u64
+priv const DEFAULT_READ_CHUNK_BYTES: u64 = 16_384u64; priv const MAX_CLIENT_ID_LEN: u64 = 64u64
+
+/// Errors raised during gateway configuration, socket hardening, peer auth, or request parsing.
+@derive(Eq, Show)
+pub enum GatewayError {
+    InvalidConfig { message: str }, InvalidSocketPath { path: str }, InsecureDirectory { path: str, mode: u16 },
+    PeerAuthDenied { uid: u32, reason: str }, BodyTooLarge { limit: u64, seen: u64 }, BadRequest { status: u16, message: str }, Io { message: str },
+}
+
+/// Errors returned by the upstream [[GatewayBackend]] service.
+@derive(Eq, Show)
+pub struct GatewayBackendError { pub status: u16, pub code: str, pub message: str }
+
+/// Per-client sliding-window request, token, and cost budget limits.
+@derive(Copy, Eq, Show)
+pub struct ClientBudgetConfig {
+    pub max_requests: u64 = DEFAULT_CLIENT_MAX_REQUESTS, pub max_tokens: u64 = DEFAULT_CLIENT_MAX_TOKENS,
+    pub max_cost_micros: u64 = DEFAULT_CLIENT_MAX_COST_MICROS, pub window_ns: u64 = DEFAULT_BUDGET_WINDOW_NS,
+}
+
+/// Per-client repeated-request loop circuit breaker limits.
+@derive(Copy, Eq, Show)
+pub struct LoopBreakerConfig {
+    pub max_repeats: u64 = DEFAULT_LOOP_MAX_REPEATS, pub window_ns: u64 = DEFAULT_LOOP_WINDOW_NS,
+    pub cooldown_ns: u64 = DEFAULT_LOOP_COOLDOWN_NS,
+}
+
+/// Hardened configuration for [[GatewayDaemon]] and `0700` UDS binding.
+@derive(Eq, Show)
+pub struct GatewayServerConfig {
+    pub socket_path: str, pub allowed_uids: Vec<u32>, pub require_0700_dir: bool = true,
+    pub max_body_bytes: u64 = DEFAULT_MAX_BODY_BYTES, pub max_head_bytes: u64 = DEFAULT_MAX_HEAD_BYTES,
+    pub max_headers: u64 = DEFAULT_MAX_HEADERS, pub max_clients: u64 = DEFAULT_MAX_CLIENTS, pub backlog: i32 = DEFAULT_BACKLOG,
+    pub budget: ClientBudgetConfig = ClientBudgetConfig {}, pub loop_breaker: LoopBreakerConfig = LoopBreakerConfig {},
+    pub default_policy: bloodpool.model.ZdrPolicy = bloodpool.model.ZdrPolicy {
+        require_zero_retention: false, residency: .Any, allow_training: false, allow_fallback_cross_region: false,
+    },
+}
+
+/// Builds a fail-closed [[GatewayServerConfig]] authorising only `owner_uid`.
+pub fn GatewayServerConfig.for_uid(socket_path: str, owner_uid: u32) -> GatewayServerConfig { GatewayServerConfig { socket_path: socket_path.clone(), allowed_uids: [owner_uid] } }
+
+/// Validates [[GatewayServerConfig]], rejecting empty UID allowlists and zero limits.
+pub fn GatewayServerConfig.validate(cfg: GatewayServerConfig) fails { GatewayError } {
+    if !bloodpool.telemetry.is_valid_socket_path(cfg.socket_path) { fail .InvalidSocketPath { path: cfg.socket_path.clone() } }
+    if cfg.allowed_uids.is_empty() { fail .InvalidConfig { message: "allowed_uids must not be empty (fail-closed)" } }
+    if cfg.max_body_bytes == 0u64 || cfg.max_head_bytes == 0u64 || cfg.max_headers == 0u64 || cfg.max_clients == 0u64 || cfg.backlog <= 0i32 { fail .InvalidConfig { message: "body, head, header, client, and backlog limits must be >= 1" } }
+    if cfg.budget.max_requests == 0u64 || cfg.budget.max_tokens == 0u64 || cfg.budget.window_ns == 0u64 { fail .InvalidConfig { message: "budget limits and window_ns must be >= 1" } }
+    if cfg.loop_breaker.max_repeats < 2u64 || cfg.loop_breaker.window_ns == 0u64 || cfg.loop_breaker.cooldown_ns == 0u64 { fail .InvalidConfig { message: "loop_breaker requires max_repeats >= 2 and positive windows" } }
+}
+
+/// Kernel-verified peer identity obtained from `SO_PEERCRED` (Linux) or `getpeereid` (macOS).
+@derive(Copy, Eq, Show)
+pub struct PeerIdentity { pub uid: u32, pub gid: u32, pub pid: Option<i32> }
+
+/// Converts a `std.os.UnixPeer` into a [[PeerIdentity]].
+pub fn PeerIdentity.from_unix_peer(p: std.os.UnixPeer) -> PeerIdentity { PeerIdentity { uid: std.os.UnixPeer.uid(p), gid: std.os.UnixPeer.gid(p), pid: std.os.UnixPeer.pid(p) } }
+
+/// Authorises a connecting peer against `cfg.allowed_uids` (fail-closed when empty).
+pub fn authorise_peer(cfg: GatewayServerConfig, peer: PeerIdentity) fails { GatewayError } {
+    if cfg.allowed_uids.is_empty() { fail .PeerAuthDenied { uid: peer.uid, reason: "no authorised UIDs configured" } }
+    for allowed in cfg.allowed_uids { if allowed == peer.uid { return } }
+    fail .PeerAuthDenied { uid: peer.uid, reason: "peer UID not in allowlist" }
+}
+
+priv fn sanitise_client_tag(raw: str) -> str {
+    let trimmed: str = raw.trim()
+    let cap: u64 = if trimmed.len() > MAX_CLIENT_ID_LEN { MAX_CLIENT_ID_LEN } else { trimmed.len() }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    for i in 0u64..cap {
+        let b: u8 = trimmed.byte(i)
+        if (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 95u8 || b == 46u8 { out.push_byte(b) }
+    }
+    out.to_str() catch { _ => "" }
+}
+
+/// Builds a UID-scoped client identifier so callers cannot spoof another UID's quota bucket.
+pub fn scoped_client_key(peer: PeerIdentity, header_id: Option<str>) -> str {
+    match header_id {
+        .Some(raw) => { let tag = sanitise_client_tag(raw); if tag.is_empty() { "uid:${peer.uid}" } else { "uid:${peer.uid}:${tag}" } },
+        .None => "uid:${peer.uid}",
+    }
+}
+
+/// Ensures the parent directory of `socket_path` exists and has strict `0700` permissions.
+pub fn prepare_socket_dir(socket_path: str, require_0700: bool) needs { std.sys.Fs } fails { GatewayError } {
+    if !bloodpool.telemetry.is_valid_socket_path(socket_path) { fail .InvalidSocketPath { path: socket_path.clone() } }
+    let dir: str = bloodpool.telemetry.parent_dir(socket_path)
+    if !(std.sys.Fs.exists(dir) catch { _ => false }) {
+        std.sys.Fs.create_dir_mode(dir, REQUIRED_DIR_MODE_U32) catch { e => fail .Io { message: "failed to create socket dir '${e.path}'" } }
+    }
+    let st = std.sys.Fs.stat(dir) catch { e => fail .Io { message: "failed to stat socket dir '${e.path}'" } }
+    if st.kind != .Dir { fail .InvalidSocketPath { path: dir } }
+    if require_0700 && !bloodpool.telemetry.is_0700_safe(st.mode) { fail .InsecureDirectory { path: dir, mode: st.mode & bloodpool.telemetry.MODE_PERM_MASK } }
+}
+
+/// Validates config, prepares the `0700` directory, clears stale sockets, and binds mode `0600`.
+pub fn listen_hardened(cfg: GatewayServerConfig) -> std.os.Fd needs { std.sys.Fs, std.sys.Unix } fails { GatewayError } {
+    GatewayServerConfig.validate(cfg)?
+    prepare_socket_dir(cfg.socket_path, cfg.require_0700_dir)?
+    if try { std.sys.Fs.stat(cfg.socket_path)? } is .Ok(st) {
+        if st.kind != .Other { fail .InvalidSocketPath { path: cfg.socket_path.clone() } }
+        std.sys.Fs.remove(cfg.socket_path) catch { e => fail .Io { message: "failed to clear stale socket '${e.path}'" } }
+    }
+    std.sys.Unix.listen_with_mode(cfg.socket_path, cfg.backlog, REQUIRED_SOCKET_MODE) catch { e => fail .Io { message: "failed to bind UDS '${e.path}'" } }
+}
+
+/// Specific per-client budget dimension that caused a request refusal.
+@derive(Copy, Eq, Show, std.Json)
+pub enum BudgetKind { Requests, Tokens, Cost }
+
+/// Outcome emitted by [[ClientGuard.check_and_reserve]].
+@derive(Copy, Eq, Show)
+pub enum GuardOutcome { Allowed, BudgetExceeded { kind: BudgetKind, retry_after_ns: u64 }, LoopOpen { retry_after_ns: u64 } }
+
+/// Deterministic lifetime counters for [[ClientGuard]].
+@derive(Copy, Eq, Show, std.Json)
+pub struct ClientGuardStats {
+    pub tracked_clients: u64 = 0u64, pub allowed: u64 = 0u64,
+    pub budget_rejects: u64 = 0u64, pub loop_trips: u64 = 0u64, pub evictions: u64 = 0u64,
+}
+
+priv struct ClientState {
+    priv window_start_ns: u64, priv requests: u64, priv tokens: u64, priv cost_micros: u64,
+    priv last_fp: str, priv repeat_count: u64, priv repeat_start_ns: u64,
+    priv loop_open_until_ns: u64, priv last_seen_ns: u64,
+}
+
+priv fn clone_client(c: ClientState) -> ClientState {
+    ClientState {
+        window_start_ns: c.window_start_ns, requests: c.requests, tokens: c.tokens, cost_micros: c.cost_micros,
+        last_fp: c.last_fp.clone(), repeat_count: c.repeat_count, repeat_start_ns: c.repeat_start_ns,
+        loop_open_until_ns: c.loop_open_until_ns, last_seen_ns: c.last_seen_ns,
+    }
+}
+
+/// Bounded per-client budget and repeated-request loop circuit breaker.
+pub struct ClientGuard {
+    priv budget: ClientBudgetConfig, priv loop_cfg: LoopBreakerConfig, priv max_clients: u64,
+    priv clients: Map<str, ClientState>, priv allowed: u64, priv budget_rejects: u64,
+    priv loop_trips: u64, priv evictions: u64,
+}
+
+/// Creates a new empty [[ClientGuard]].
+pub fn ClientGuard.new(budget: ClientBudgetConfig, loop_cfg: LoopBreakerConfig, max_clients: u64) -> ClientGuard {
+    ClientGuard {
+        budget, loop_cfg, max_clients: if max_clients == 0u64 { DEFAULT_MAX_CLIENTS } else { max_clients },
+        clients: Map.new<str, ClientState>(), allowed: 0u64, budget_rejects: 0u64, loop_trips: 0u64, evictions: 0u64,
+    }
+}
+
+/// Returns deterministic snapshot counters for `g`.
+pub fn ClientGuard.stats(g: ClientGuard) -> ClientGuardStats { ClientGuardStats { tracked_clients: g.clients.len(), allowed: g.allowed, budget_rejects: g.budget_rejects, loop_trips: g.loop_trips, evictions: g.evictions } }
+
+priv fn evict_oldest_client(mut g: ClientGuard) {
+    let ks = g.clients.keys_view(); if ks.is_empty() { return }
+    let victim: str = ks[0].clone()
+    let oldest_ts: u64 = match g.clients.get_view(ks[0]) { .Some(c) => c.last_seen_ns, .None => 0u64 }
+    for i in 1u64..ks.len() {
+        if g.clients.get_view(ks[i]) is .Some(c) && c.last_seen_ns < oldest_ts { oldest_ts = c.last_seen_ns; victim = ks[i].clone() }
+    }
+    let _ = g.clients.remove(victim); g.evictions = g.evictions + 1u64
+}
+
+priv fn load_client(mut g: ClientGuard, client_id: str, now_ns: u64) -> ClientState {
+    if g.clients.get_view(client_id) is .Some(c) { return clone_client(c) }
+    if g.clients.len() >= g.max_clients { evict_oldest_client(mut g) }
+    ClientState { window_start_ns: now_ns, requests: 0u64, tokens: 0u64, cost_micros: 0u64, last_fp: "", repeat_count: 0u64, repeat_start_ns: now_ns, loop_open_until_ns: 0u64, last_seen_ns: now_ns }
+}
+
+priv fn check_budget(b: ClientBudgetConfig, c: ClientState, est_tokens: u64, now_ns: u64) -> Option<GuardOutcome> {
+    let retry: u64 = std.u64.saturating_sub(std.u64.saturating_add(c.window_start_ns, b.window_ns), now_ns)
+    if c.requests >= b.max_requests { return .Some(.BudgetExceeded { kind: .Requests, retry_after_ns: retry }) }
+    if std.u64.saturating_add(c.tokens, est_tokens) > b.max_tokens { return .Some(.BudgetExceeded { kind: .Tokens, retry_after_ns: retry }) }
+    if b.max_cost_micros > 0u64 && c.cost_micros >= b.max_cost_micros { return .Some(.BudgetExceeded { kind: .Cost, retry_after_ns: retry }) }
+    .None
+}
+
+/// Evaluates loop breaker and budget limits for `client_id` at monotonic `now_ns`, reserving quota on `.Allowed`.
+pub fn ClientGuard.check_and_reserve(mut g: ClientGuard, client_id: str, fingerprint: str, est_tokens: u64, now_ns: u64) -> GuardOutcome {
+    let c: ClientState = load_client(mut g, client_id, now_ns); c.last_seen_ns = now_ns
+    if c.loop_open_until_ns > now_ns {
+        g.loop_trips = g.loop_trips + 1u64; let rem: u64 = c.loop_open_until_ns - now_ns
+        g.clients.insert(client_id.clone(), c); return .LoopOpen { retry_after_ns: rem }
+    }
+    if now_ns >= std.u64.saturating_add(c.window_start_ns, g.budget.window_ns) { c.window_start_ns = now_ns; c.requests = 0u64; c.tokens = 0u64; c.cost_micros = 0u64 }
+    if check_budget(g.budget, c, est_tokens, now_ns) is .Some(denied) { g.budget_rejects = g.budget_rejects + 1u64; g.clients.insert(client_id.clone(), c); return denied }
+    if !fingerprint.is_empty() {
+        let same_win: bool = now_ns < std.u64.saturating_add(c.repeat_start_ns, g.loop_cfg.window_ns)
+        if same_win && c.last_fp == fingerprint { c.repeat_count = c.repeat_count + 1u64 } else { c.last_fp = fingerprint.clone(); c.repeat_count = 1u64; c.repeat_start_ns = now_ns }
+        if c.repeat_count >= g.loop_cfg.max_repeats {
+            c.loop_open_until_ns = std.u64.saturating_add(now_ns, g.loop_cfg.cooldown_ns); c.repeat_count = 0u64
+            g.loop_trips = g.loop_trips + 1u64; g.clients.insert(client_id.clone(), c); return .LoopOpen { retry_after_ns: g.loop_cfg.cooldown_ns }
+        }
+    }
+    c.requests = c.requests + 1u64; c.tokens = std.u64.saturating_add(c.tokens, est_tokens); g.allowed = g.allowed + 1u64
+    g.clients.insert(client_id.clone(), c); .Allowed
+}
+
+/// Reconciles reserved tokens against observed usage and accumulates USD-micro cost.
+pub fn ClientGuard.reconcile_usage(mut g: ClientGuard, client_id: str, reserved: u64, actual: u64, cost_micros: u64, now_ns: u64) {
+    let .Some(raw_c) = g.clients.get_view(client_id) else { return }
+    let c: ClientState = clone_client(raw_c)
+    if now_ns < c.window_start_ns || now_ns >= std.u64.saturating_add(c.window_start_ns, g.budget.window_ns) { return }
+    c.tokens = std.u64.saturating_add(std.u64.saturating_sub(c.tokens, reserved), actual)
+    c.cost_micros = std.u64.saturating_add(c.cost_micros, cost_micros)
+    g.clients.insert(client_id.clone(), c)
+}
+
+/// Parsed, size-bounded HTTP/1.x request produced by 1P `pkg/http`.
+@derive(Eq, Show)
+pub struct ParsedHttpRequest { pub method: http.Method, pub path: str, pub body: Vec<u8>, pub client_id: Option<str> }
+
+/// Parses an HTTP/1.x request using 1P `http.next_request_with_limits` with strict head/body bounds.
+pub fn parse_bounded_http_request(cfg: GatewayServerConfig, raw: [u8]) -> ParsedHttpRequest fails { GatewayError } {
+    if raw.len() > std.u64.saturating_add(cfg.max_head_bytes, cfg.max_body_bytes) { fail .BodyTooLarge { limit: cfg.max_body_bytes, seen: raw.len() } }
+    let limits = http.ConnLimits { max_head: cfg.max_head_bytes, max_headers: cfg.max_headers, max_body: cfg.max_body_bytes }
+    let last_scan: u64 = 0u64
+    let wire: http.WireRequest = match http.next_request_with_limits(raw, mut last_scan, limits) {
+        .Whole { req } => req,
+        .More => fail .BadRequest { status: 400u16, message: "incomplete HTTP request" },
+        .Refused { status, .. } => { if status == 413u16 { fail .BodyTooLarge { limit: cfg.max_body_bytes, seen: raw.len() } }; fail .BadRequest { status, message: http.reason(status) } },
+    }
+    if wire.body.len.to_u64() > cfg.max_body_bytes { fail .BodyTooLarge { limit: cfg.max_body_bytes, seen: wire.body.len.to_u64() } }
+    let t_off: u64 = wire.head.target.off.to_u64(); let p_len: u64 = wire.head.path_len.to_u64()
+    let b_off: u64 = wire.body.off.to_u64(); let b_len: u64 = wire.body.len.to_u64()
+    if t_off + p_len > raw.len() || b_off + b_len > raw.len() { fail .BadRequest { status: 400u16, message: "invalid HTTP span bounds" } }
+    let path: str = std.text.from_utf8_slice(raw[t_off..(t_off + p_len)]) catch { _ => fail .BadRequest { status: 400u16, message: "request path must be valid UTF-8" } }
+    let body: Vec<u8> = Vec.new<u8>(); body.push_bytes(raw[b_off..(b_off + b_len)])
+    ParsedHttpRequest { method: wire.head.method, path, body, client_id: http.request_header(wire, raw, "x-client-id") }
+}
+
+/// Formats an HTTP/1.1 response with `Content-Length` and `Connection: close`.
+pub fn format_http_response(status: u16, content_type: str, body: str) -> str { "HTTP/1.1 ${status} ${http.reason(status)}\r\nContent-Type: ${content_type}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}" }
+/// Formats a structured JSON error response over HTTP/1.1.
+pub fn json_error_response(status: u16, code: str, message: str) -> str { format_http_response(status, "application/json", "{\"error\":{\"code\":${std.json.encode<str>(code)},\"message\":${std.json.encode<str>(message)}}}") }
+priv fn parse_role(raw: str) -> Option<bloodpool.model.Role> { match raw { "system" => .Some(.System), "user" => .Some(.User), "assistant" => .Some(.Assistant), "tool" => .Some(.Tool), _ => .None } }
+priv fn finish_reason_wire(r: bloodpool.model.FinishReason) -> str { match r { .Stop => "stop", .Length => "length", .ToolCalls => "tool_calls", .ContentFilter => "content_filter", .Cancelled => "stop", .Error => "error" } }
+
+/// Decodes an OpenAI-compatible `/v1/chat/completions` JSON payload into [[bloodpool.model.ChatRequest]].
+pub fn decode_openai_chat_request(body: [u8], request_id: str, client_id: str, default_policy: bloodpool.model.ZdrPolicy) -> bloodpool.model.ChatRequest fails { GatewayError } {
+    let root = std.json.Cursor.new(body)
+    let model: str = root.str_or("model", "") catch { _ => fail .BadRequest { status: 400u16, message: "invalid JSON body" } }
+    let arr = root.field("messages") catch { _ => fail .BadRequest { status: 400u16, message: "missing messages array" } }
+    let msgs: Vec<bloodpool.model.Message> = Vec.new<bloodpool.model.Message>()
+    loop {
+        let .Some(mc) = (arr.next_elem() catch { _ => fail .BadRequest { status: 400u16, message: "malformed messages array" } }) else { break }
+        let .Some(role) = parse_role(mc.str_or("role", "") catch { _ => fail .BadRequest { status: 400u16, message: "message role must be a string" } }) else { fail .BadRequest { status: 400u16, message: "unsupported message role" } }
+        let content: str = mc.str_or("content", "") catch { _ => fail .BadRequest { status: 400u16, message: "message content must be a string" } }
+        msgs.push(bloodpool.model.Message { role, content, name: mc.opt_str("name") catch { _ => .None }, tool_call_id: mc.opt_str("tool_call_id") catch { _ => .None } })
+    }
+    if msgs.is_empty() { fail .BadRequest { status: 400u16, message: "messages must not be empty" } }
+    bloodpool.model.ChatRequest {
+        request_id: request_id.clone(), model, messages: msgs, tools: Vec.new<bloodpool.model.ToolDefinition>(),
+        max_tokens: root.opt_u64("max_tokens") catch { _ => .None }, temperature: root.opt_f64("temperature") catch { _ => .None },
+        stream: root.bool_or("stream", false) catch { _ => false }, policy: default_policy, client_id: .Some(client_id.clone()),
+    }
+}
+
+/// Encodes a normalised [[bloodpool.model.ChatResponse]] into OpenAI `/v1/chat/completions` JSON.
+pub fn encode_openai_chat_response(resp: bloodpool.model.ChatResponse) -> str {
+    let rid: str = if resp.provider_response_id.is_empty() { resp.request_id } else { resp.provider_response_id }
+    "{\"id\":${std.json.encode<str>(rid)},\"object\":\"chat.completion\",\"model\":${std.json.encode<str>(resp.model)},\"provider\":${std.json.encode<str>(resp.provider)},\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":${std.json.encode<str>(resp.content)}},\"finish_reason\":\"${finish_reason_wire(resp.finish_reason)}\"}],\"usage\":{\"prompt_tokens\":${resp.usage.input_tokens},\"completion_tokens\":${resp.usage.output_tokens},\"total_tokens\":${bloodpool.model.TokenUsage.total(resp.usage)},\"prompt_tokens_details\":{\"cached_tokens\":${resp.usage.cached_tokens}}}}"
+}
+
+priv fn estimate_request_tokens(req: bloodpool.model.ChatRequest) -> u64 {
+    let chars: u64 = 0u64; for m in req.messages { chars = std.u64.saturating_add(chars, m.content.len()) }
+    std.u64.saturating_add((chars / 4u64) + 1u64, req.max_tokens ?? 0u64)
+}
+
+/// Result returned by [[GatewayBackend.chat]] pairing the response with failover count.
+@derive(Eq, Show)
+pub struct ChatExecution { pub response: bloodpool.model.ChatResponse, pub failover_count: u64 = 0u64 }
+
+/// Mockable upstream dispatch service isolating provider routing and pools from the UDS layer.
+pub service GatewayBackend {
+    fn chat(req: bloodpool.model.ChatRequest) -> ChatExecution fails { GatewayBackendError }
+    fn acp(raw_json: str, client_id: str) -> str fails { GatewayBackendError }
+    fn status_json() -> str; fn health_json() -> (bool, str)
+}
+
+/// Cumulative deterministic statistics tracked by [[GatewayDaemon]].
+@derive(Copy, Eq, Show, std.Json)
+pub struct GatewayStats {
+    pub requests_total: u64 = 0u64, pub chat_requests: u64 = 0u64, pub acp_requests: u64 = 0u64,
+    pub status_checks: u64 = 0u64, pub health_checks: u64 = 0u64, pub auth_denied: u64 = 0u64,
+    pub body_too_large: u64 = 0u64, pub budget_denied: u64 = 0u64, pub loop_trips: u64 = 0u64,
+    pub errors: u64 = 0u64, pub dlp_redactions: u64 = 0u64, pub telltale_emitted: u64 = 0u64, pub telltale_noops: u64 = 0u64,
+}
+
+/// Stateful hardened UDS gateway daemon combining auth, bounds, guards, and optional Telltale metrics.
+pub struct GatewayDaemon {
+    pub config: GatewayServerConfig, pub guard: ClientGuard,
+    pub emitter: bloodpool.telemetry.TelltaleEmitter, pub stats: GatewayStats, priv next_req_id: u64,
+}
+
+/// Constructs a new [[GatewayDaemon]] with zeroed statistics and the supplied Telltale config.
+pub fn GatewayDaemon.new(config: GatewayServerConfig, telltale_cfg: bloodpool.telemetry.TelltaleConfig) -> GatewayDaemon {
+    GatewayDaemon {
+        config: config.clone(), guard: ClientGuard.new(config.budget, config.loop_breaker, config.max_clients),
+        emitter: bloodpool.telemetry.TelltaleEmitter.new(telltale_cfg), stats: GatewayStats {}, next_req_id: 1u64,
+    }
+}
+
+/// Returns a snapshot copy of daemon statistics.
+pub fn GatewayDaemon.stats(d: GatewayDaemon) -> GatewayStats { d.stats }
+
+priv fn request_fingerprint(path: str, body: [u8]) -> str {
+    let buf: Vec<u8> = Vec.new<u8>(); buf.push_bytes(std.bytes.of_str(path).view_of()); buf.push(0u8); buf.push_bytes(body)
+    bloodpool.pool.sha256_hex(buf.view_of())
+}
+
+priv fn emit_metrics(mut d: GatewayDaemon, m: bloodpool.telemetry.TelltaleRequestMetrics) needs { bloodpool.telemetry.TelltaleTransport, bloodpool.telemetry.TelltaleClock } {
+    let (next_em, outcome) = bloodpool.telemetry.TelltaleEmitter.emit_request(move d.emitter, m)
+    d.emitter = next_em
+    if bloodpool.telemetry.TelltaleEmitOutcome.is_emitted(outcome) { d.stats.telltale_emitted = d.stats.telltale_emitted + 1u64 } else { d.stats.telltale_noops = d.stats.telltale_noops + 1u64 }
+}
+
+priv fn guard_or_error(mut d: GatewayDaemon, client_key: str, path: str, body: [u8], est: u64, now_ns: u64) -> Option<str> {
+    match d.guard.check_and_reserve(client_key, request_fingerprint(path, body), est, now_ns) {
+        .Allowed => .None,
+        .BudgetExceeded { .. } => { d.stats.budget_denied = d.stats.budget_denied + 1u64; .Some(json_error_response(429u16, "budget_exceeded", "client budget exceeded")) },
+        .LoopOpen { .. } => { d.stats.loop_trips = d.stats.loop_trips + 1u64; .Some(json_error_response(429u16, "loop_circuit_open", "repeated request loop blocked")) },
+    }
+}
+
+priv fn handle_chat(mut d: GatewayDaemon, req_id: str, client_key: str, body: [u8], now_ns: u64) -> str
+    needs { GatewayBackend, bloodpool.telemetry.TelltaleTransport, bloodpool.telemetry.TelltaleClock }
+{
+    d.stats.chat_requests = d.stats.chat_requests + 1u64
+    let parsed_req = decode_openai_chat_request(body, req_id, client_key, d.config.default_policy) catch {
+        GatewayError.BadRequest { status, message } => { d.stats.errors = d.stats.errors + 1u64; return json_error_response(status, "invalid_request", message) },
+        _ => { d.stats.errors = d.stats.errors + 1u64; return json_error_response(400u16, "invalid_request", "malformed request") },
+    }
+    let est: u64 = estimate_request_tokens(parsed_req)
+    if guard_or_error(mut d, client_key, PATH_CHAT_COMPLETIONS, body, est, now_ns) is .Some(err_resp) { return err_resp }
+    let (clean_req, dlp) = bloodpool.security.redact_request(parsed_req, bloodpool.security.RedactionCounters.zero())
+    d.stats.dlp_redactions = d.stats.dlp_redactions + dlp.total
+    let exec: ChatExecution = match try { GatewayBackend.chat(clean_req)? } {
+        .Ok(res) => res,
+        .Err(err) => { d.guard.reconcile_usage(client_key, est, 0u64, 0u64, now_ns); d.stats.errors = d.stats.errors + 1u64; return json_error_response(err.status, err.code, err.message) },
+    }
+    d.guard.reconcile_usage(client_key, est, bloodpool.model.TokenUsage.total(exec.response.usage), exec.response.cost_usd_micros, now_ns)
+    emit_metrics(mut d, bloodpool.telemetry.TelltaleRequestMetrics {
+        provider: exec.response.provider.clone(), model: exec.response.model.clone(),
+        tokens_input: exec.response.usage.input_tokens, tokens_output: exec.response.usage.output_tokens,
+        tokens_cached: exec.response.usage.cached_tokens, ttft_ms: exec.response.ttft_ms,
+        req_duration_ms: exec.response.duration_ms, pool_warm_hit: exec.response.cache_hit,
+        failover_count: exec.failover_count, dlp_redactions: dlp.total, cost_usd_micros: exec.response.cost_usd_micros, timestamp_ns: now_ns,
+    })
+    format_http_response(200u16, "application/json", encode_openai_chat_response(exec.response))
+}
+
+priv fn is_valid_jsonrpc(body: [u8]) -> bool {
+    let inc = jsonrpc.parse_incoming_bytes(body) catch { _ => return false }
+    match inc {
+        .Single { item } => !(item is .Invalid { .. }),
+        .Batch { items } => { if items.is_empty() { return false }; for it in items { if it is .Invalid { .. } { return false } }; true },
+    }
+}
+
+priv fn handle_acp(mut d: GatewayDaemon, client_key: str, body: [u8], now_ns: u64) -> str
+    needs { GatewayBackend, bloodpool.telemetry.TelltaleTransport, bloodpool.telemetry.TelltaleClock }
+{
+    d.stats.acp_requests = d.stats.acp_requests + 1u64
+    if !is_valid_jsonrpc(body) { d.stats.errors = d.stats.errors + 1u64; return json_error_response(400u16, "invalid_jsonrpc", "malformed JSON-RPC 2.0 payload") }
+    if guard_or_error(mut d, client_key, PATH_ACP, body, 1u64, now_ns) is .Some(err_resp) { return err_resp }
+    let raw_text: str = std.text.from_utf8_slice(body) catch { _ => { d.stats.errors = d.stats.errors + 1u64; return json_error_response(400u16, "invalid_utf8", "payload must be valid UTF-8") } }
+    let redacted = bloodpool.security.redact_text(raw_text); d.stats.dlp_redactions = d.stats.dlp_redactions + redacted.counters.total
+    let out_json: str = match try { GatewayBackend.acp(redacted.text, client_key)? } {
+        .Ok(resp) => resp,
+        .Err(err) => { d.stats.errors = d.stats.errors + 1u64; return json_error_response(err.status, err.code, err.message) },
+    }
+    emit_metrics(mut d, bloodpool.telemetry.TelltaleRequestMetrics { provider: "acp", model: "acp-v1", dlp_redactions: redacted.counters.total, timestamp_ns: now_ns })
+    format_http_response(200u16, "application/json", out_json)
+}
+
+priv fn build_status_payload(d: GatewayDaemon, backend_raw: str) -> str {
+    let gs = d.guard.stats()
+    "{\"gateway\":{\"requests_total\":${d.stats.requests_total},\"auth_denied\":${d.stats.auth_denied},\"budget_denied\":${d.stats.budget_denied},\"loop_trips\":${d.stats.loop_trips},\"body_too_large\":${d.stats.body_too_large},\"dlp_redactions\":${d.stats.dlp_redactions},\"tracked_clients\":${gs.tracked_clients},\"telltale_emitted\":${d.stats.telltale_emitted},\"telltale_noops\":${d.stats.telltale_noops}},\"backend\":${backend_raw}}"
+}
+
+/// Processes a single authenticated HTTP/1.x request buffer and returns `(updated_daemon, response)`.
+pub fn GatewayDaemon.handle_http_bytes(move d: GatewayDaemon, peer: PeerIdentity, raw: [u8]) -> (GatewayDaemon, str)
+    needs { GatewayBackend, bloodpool.telemetry.TelltaleTransport, bloodpool.telemetry.TelltaleClock }
+{
+    d.stats.requests_total = d.stats.requests_total + 1u64
+    if try { authorise_peer(d.config, peer)? } is .Err(_) { d.stats.auth_denied = d.stats.auth_denied + 1u64; return (d, json_error_response(403u16, "peer_auth_denied", "peer UID not authorised")) }
+    let req = parse_bounded_http_request(d.config, raw) catch {
+        GatewayError.BodyTooLarge { .. } => { d.stats.body_too_large = d.stats.body_too_large + 1u64; return (d, json_error_response(413u16, "payload_too_large", "request exceeds configured limit")) },
+        GatewayError.BadRequest { status, message } => { d.stats.errors = d.stats.errors + 1u64; return (d, json_error_response(status, "bad_request", message)) },
+        _ => { d.stats.errors = d.stats.errors + 1u64; return (d, json_error_response(400u16, "bad_request", "invalid HTTP request")) },
+    }
+    let now_ns: u64 = bloodpool.telemetry.TelltaleClock.now_ns(); let req_id: str = "bp-${d.next_req_id}"; d.next_req_id = d.next_req_id + 1u64
+    let client_key: str = scoped_client_key(peer, req.client_id)
+    let resp: str = if req.path == PATH_HEALTH {
+        if req.method != .Get { json_error_response(405u16, "method_not_allowed", "use GET for /v1/health") }
+        else { d.stats.health_checks = d.stats.health_checks + 1u64; let (ok, body) = GatewayBackend.health_json(); format_http_response(if ok { 200u16 } else { 503u16 }, "application/json", body) }
+    } else if req.path == PATH_STATUS {
+        if req.method != .Get { json_error_response(405u16, "method_not_allowed", "use GET for /v1/status") }
+        else { d.stats.status_checks = d.stats.status_checks + 1u64; format_http_response(200u16, "application/json", build_status_payload(d, GatewayBackend.status_json())) }
+    } else if req.path == PATH_CHAT_COMPLETIONS {
+        if req.method == .Post { handle_chat(mut d, req_id, client_key, req.body.view_of(), now_ns) } else { json_error_response(405u16, "method_not_allowed", "use POST for /v1/chat/completions") }
+    } else if req.path == PATH_ACP {
+        if req.method == .Post { handle_acp(mut d, client_key, req.body.view_of(), now_ns) } else { json_error_response(405u16, "method_not_allowed", "use POST for /v1/acp") }
+    } else { json_error_response(404u16, "not_found", "unknown gateway endpoint") }
+    (d, resp)
+}
+
+priv fn read_bounded_conn(fd: std.os.Fd, max_wire: u64) -> Vec<u8> needs { std.sys.Net } fails { GatewayError } {
+    let out: Vec<u8> = Vec.new<u8>(); let limit: u64 = std.u64.saturating_add(max_wire, 1u64)
+    while out.len() < limit {
+        let room: u64 = std.num.min<u64>(DEFAULT_READ_CHUNK_BYTES, limit - out.len()); let buf = std.bytes.Bytes.with_capacity(room)
+        let n: u64 = std.sys.Net.recv_upto(fd, mut buf, room) catch { e => fail .Io { message: "recv failed: ${e.path}" } }
+        if n == 0u64 { break }; out.push_bytes(buf.view_of())
+        if out.len() > max_wire { fail .BodyTooLarge { limit: max_wire, seen: out.len() } }
+    }
+    out
+}
+
+/// Accepts and serves one connection from `listener`, closing the client socket before returning.
+pub fn GatewayDaemon.serve_one(move d: GatewayDaemon, listener: std.os.Fd) -> GatewayDaemon
+    needs { std.sys.Unix, std.sys.Net, GatewayBackend, bloodpool.telemetry.TelltaleTransport, bloodpool.telemetry.TelltaleClock }
+{
+    let .Ok(conn) = try { std.sys.Unix.accept(listener)? } else { d.stats.errors = d.stats.errors + 1u64; return d }
+    defer std.sys.Net.close_quiet(move conn)
+    let .Ok(raw_peer) = try { std.sys.Unix.peer(conn)? } else {
+        d.stats.auth_denied = d.stats.auth_denied + 1u64
+        let _ = try { std.sys.Net.send(conn, std.bytes.of_str(json_error_response(403u16, "peer_auth_denied", "SO_PEERCRED lookup failed")).view_of())? }; return d
+    }
+    let peer: PeerIdentity = PeerIdentity.from_unix_peer(raw_peer)
+    if try { authorise_peer(d.config, peer)? } is .Err(_) {
+        d.stats.auth_denied = d.stats.auth_denied + 1u64
+        let _ = try { std.sys.Net.send(conn, std.bytes.of_str(json_error_response(403u16, "peer_auth_denied", "peer UID not authorised")).view_of())? }; return d
+    }
+    let max_wire: u64 = std.u64.saturating_add(d.config.max_head_bytes, d.config.max_body_bytes)
+    let resp: str = match try { read_bounded_conn(conn, max_wire)? } {
+        .Ok(raw) => { let (next_d, out) = GatewayDaemon.handle_http_bytes(move d, peer, raw.view_of()); d = next_d; out },
+        .Err(.BodyTooLarge { .. }) => { d.stats.body_too_large = d.stats.body_too_large + 1u64; json_error_response(413u16, "payload_too_large", "request exceeds configured limit") },
+        .Err(_) => { d.stats.errors = d.stats.errors + 1u64; json_error_response(400u16, "io_error", "failed reading request") },
+    }
+    let _ = try { std.sys.Net.send(conn, std.bytes.of_str(resp).view_of())? }; d
+}
+
+/// Serves up to `max_requests` connections (or loops indefinitely when `max_requests == 0`).
+pub fn GatewayDaemon.serve_listener(move d: GatewayDaemon, listener: std.os.Fd, max_requests: u64) -> GatewayDaemon
+    needs { std.sys.Unix, std.sys.Net, GatewayBackend, bloodpool.telemetry.TelltaleTransport, bloodpool.telemetry.TelltaleClock }
+{
+    let handled: u64 = 0u64
+    while max_requests == 0u64 || handled < max_requests { d = GatewayDaemon.serve_one(move d, listener); handled = handled + 1u64 }
+    d
+}

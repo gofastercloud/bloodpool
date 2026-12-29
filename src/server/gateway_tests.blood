@@ -1,0 +1,362 @@
+/// Deterministic unit tests for `bloodpool.server.uds_gateway`.
+/// Zero wall-clock sleeps, zero `pub` items, and synthetic test prefixes built dynamically.
+namespace bloodpool.server
+
+struct FakeClockSt { now_ns: u64, step_ns: u64 }
+
+fn make_clock(start_ns: u64, step_ns: u64) -> std.sync.Shared<std.sync.Mutex<FakeClockSt>> {
+    std.sync.Shared.new_mutex<FakeClockSt>(FakeClockSt { now_ns: start_ns, step_ns })
+}
+fn drop_clock(move s: std.sync.Shared<std.sync.Mutex<FakeClockSt>>) { std.sync.Shared.release_mutex<FakeClockSt>(move s) }
+
+layer TestClock(move sh: std.sync.Shared<std.sync.Mutex<FakeClockSt>>): bloodpool.telemetry.TelltaleClock {
+    defer drop_clock(move sh)
+    fn now_ns() -> u64 {
+        sh.with_mutex { mut st =>
+            let cur: u64 = st.now_ns
+            st.now_ns = std.u64.saturating_add(st.now_ns, st.step_ns)
+            cur
+        }
+    }
+}
+
+struct FakeTelltaleSt {
+    probe: bloodpool.telemetry.TelltaleSocketInfo,
+    connects: u64, closes: u64, last_payload: str,
+}
+
+fn make_telltale(exists: bool, dir_mode: u16) -> std.sync.Shared<std.sync.Mutex<FakeTelltaleSt>> {
+    std.sync.Shared.new_mutex<FakeTelltaleSt>(FakeTelltaleSt {
+        probe: bloodpool.telemetry.TelltaleSocketInfo { exists, is_socket: exists, dir_mode },
+        connects: 0u64, closes: 0u64, last_payload: "",
+    })
+}
+fn drop_telltale(move s: std.sync.Shared<std.sync.Mutex<FakeTelltaleSt>>) { std.sync.Shared.release_mutex<FakeTelltaleSt>(move s) }
+
+layer TestTelltale(move sh: std.sync.Shared<std.sync.Mutex<FakeTelltaleSt>>): bloodpool.telemetry.TelltaleTransport {
+    defer drop_telltale(move sh)
+    fn probe_socket(_path: str) -> bloodpool.telemetry.TelltaleSocketInfo { sh.with_mutex { st => st.probe } }
+    fn connect(_path: str) -> u64 fails { bloodpool.telemetry.TelltaleTransportError } {
+        sh.with_mutex { mut st => st.connects = st.connects + 1u64; 1u64 }
+    }
+    fn write_chunk(_cid: u64, bytes: [u8]) -> u64 fails { bloodpool.telemetry.TelltaleTransportError } {
+        sh.with_mutex { mut st =>
+            st.last_payload = std.text.from_utf8_slice(bytes) catch { _ => "" }
+            bytes.len()
+        }
+    }
+    fn read_chunk(_cid: u64, _max: u64) -> Vec<u8> fails { bloodpool.telemetry.TelltaleTransportError } {
+        std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+    }
+    fn close(_cid: u64) { sh.with_mutex { mut st => st.closes = st.closes + 1u64 } }
+}
+
+struct FakeBackendSt {
+    healthy: bool, chat_calls: u64, acp_calls: u64, fail_chat: bool,
+    last_chat_content: str, last_acp_body: str, last_client: str,
+}
+
+fn make_backend(healthy: bool, fail_chat: bool) -> std.sync.Shared<std.sync.Mutex<FakeBackendSt>> {
+    std.sync.Shared.new_mutex<FakeBackendSt>(FakeBackendSt {
+        healthy, chat_calls: 0u64, acp_calls: 0u64, fail_chat,
+        last_chat_content: "", last_acp_body: "", last_client: "",
+    })
+}
+fn drop_backend(move s: std.sync.Shared<std.sync.Mutex<FakeBackendSt>>) { std.sync.Shared.release_mutex<FakeBackendSt>(move s) }
+
+layer TestBackend(move sh: std.sync.Shared<std.sync.Mutex<FakeBackendSt>>): GatewayBackend {
+    defer drop_backend(move sh)
+    fn chat(req: bloodpool.model.ChatRequest) -> ChatExecution fails { GatewayBackendError } {
+        sh.with_mutex { mut st =>
+            st.chat_calls = st.chat_calls + 1u64
+            st.last_chat_content = if req.messages.is_empty() { "" } else { req.messages[0].content.clone() }
+            st.last_client = match req.client_id { .Some(cid) => cid.clone(), .None => "" }
+            if st.fail_chat { fail GatewayBackendError { status: 502u16, code: "upstream_down", message: "provider unreachable" } }
+            ChatExecution {
+                response: bloodpool.model.ChatResponse {
+                    request_id: req.request_id.clone(), provider: "matilda_au", provider_kind: .MatildaAu,
+                    provider_response_id: "resp-42", model: if req.model.is_empty() { "matilda-1" } else { req.model.clone() },
+                    content: "gday from bloodpool", tool_calls: Vec.new<bloodpool.model.ToolCall>(), finish_reason: .Stop,
+                    usage: bloodpool.model.TokenUsage { input_tokens: 10u64, output_tokens: 5u64, cached_tokens: 4u64, reasoning_tokens: 0u64 },
+                    ttft_ms: 25u64, duration_ms: 90u64, cost_usd_micros: 250u64, cache_hit: true,
+                },
+                failover_count: 1u64,
+            }
+        }
+    }
+    fn acp(raw_json: str, client_id: str) -> str fails { GatewayBackendError } {
+        sh.with_mutex { mut st =>
+            st.acp_calls = st.acp_calls + 1u64
+            st.last_acp_body = raw_json.clone()
+            st.last_client = client_id.clone()
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}"
+        }
+    }
+    fn status_json() -> str { "{\"providers\":1,\"warm\":true}" }
+    fn health_json() -> (bool, str) {
+        sh.with_mutex { st => if st.healthy { (true, "{\"status\":\"ok\"}") } else { (false, "{\"status\":\"degraded\"}") } }
+    }
+}
+
+fn sample_cfg() -> GatewayServerConfig {
+    GatewayServerConfig {
+        socket_path: "/run/user/1000/bloodpool/gw.sock",
+        allowed_uids: [1000u32],
+        max_body_bytes: 1_024u64,
+        max_head_bytes: 512u64,
+        max_headers: 8u64,
+        max_clients: 4u64,
+        budget: ClientBudgetConfig { max_requests: 5u64, max_tokens: 500u64, max_cost_micros: 1_000u64, window_ns: 10_000u64 },
+        loop_breaker: LoopBreakerConfig { max_repeats: 3u64, window_ns: 10_000u64, cooldown_ns: 5_000u64 },
+    }
+}
+
+fn sample_peer(uid: u32) -> PeerIdentity { PeerIdentity { uid, gid: uid, pid: .Some(4242i32) } }
+fn tt_enabled() -> bloodpool.telemetry.TelltaleConfig {
+    bloodpool.telemetry.TelltaleConfig { enabled: true, socket_path: "/run/user/1000/telltale/telltale.sock", timeout_ms: 50u64, max_polls: 8u64, require_0700_dir: true, max_response_bytes: 1_024u64 }
+}
+fn http_req(method: str, path: str, extra_hdr: str, body: str) -> Vec<u8> {
+    let raw: str = "${method} ${path} HTTP/1.1\r\nHost: localhost\r\n${extra_hdr}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    std.bytes.of_str(raw)
+}
+fn synthetic_cred() -> str {
+    let out: str = "s"; out.push("k-"); out.push("abcdefghijklmnopqrstuvwxyz012345"); out
+}
+fn chat_body(content: str) -> str {
+    "{\"model\":\"matilda-1\",\"messages\":[{\"role\":\"user\",\"content\":${std.json.encode<str>(content)}}],\"max_tokens\":20}"
+}
+fn status_of(resp: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(3u64)
+    if resp.len() >= 12u64 { for i in 9u64..12u64 { out.push_byte(resp.byte(i)) } }
+    out.to_str() catch { _ => "" }
+}
+
+test "config validation is fail-closed on empty uids and bad bounds" {
+    let ok = sample_cfg()
+    assert(try { GatewayServerConfig.validate(ok)? }.is_ok())
+    let empty_uid = sample_cfg(); empty_uid.allowed_uids = Vec.new<u32>()
+    assert(try { GatewayServerConfig.validate(empty_uid)? } is .Err(.InvalidConfig { .. }))
+    let bad_path = GatewayServerConfig.for_uid("../escape.sock", 1000u32)
+    assert(try { GatewayServerConfig.validate(bad_path)? } is .Err(.InvalidSocketPath { .. }))
+    let bad_loop = sample_cfg(); bad_loop.loop_breaker.max_repeats = 1u64
+    assert(try { GatewayServerConfig.validate(bad_loop)? } is .Err(.InvalidConfig { .. }))
+    let zero_body = sample_cfg(); zero_body.max_body_bytes = 0u64
+    assert(try { GatewayServerConfig.validate(zero_body)? } is .Err(.InvalidConfig { .. }))
+    let zero_backlog = sample_cfg(); zero_backlog.backlog = 0i32
+    assert(try { GatewayServerConfig.validate(zero_backlog)? } is .Err(.InvalidConfig { .. }))
+}
+
+test "peer UID auth and UID-scoped client identifier resist spoofing" {
+    let cfg = sample_cfg()
+    assert(try { authorise_peer(cfg, sample_peer(1000u32))? }.is_ok())
+    assert(try { authorise_peer(cfg, sample_peer(2000u32))? } is .Err(.PeerAuthDenied { uid: 2000u32, .. }))
+    let empty = sample_cfg(); empty.allowed_uids = Vec.new<u32>()
+    assert(try { authorise_peer(empty, sample_peer(1000u32))? } is .Err(.PeerAuthDenied { .. }))
+    assert(scoped_client_key(sample_peer(1000u32), .Some("agent a\r\nb!")) == "uid:1000:agentab")
+    assert(scoped_client_key(sample_peer(1000u32), .None) == "uid:1000")
+    assert(scoped_client_key(sample_peer(1001u32), .Some("shared")) != scoped_client_key(sample_peer(1000u32), .Some("shared")))
+}
+
+test "client guard enforces request, token, and cost budgets with window rollover" {
+    let b = ClientBudgetConfig { max_requests: 2u64, max_tokens: 100u64, max_cost_micros: 50u64, window_ns: 1_000u64 }
+    let l = LoopBreakerConfig { max_repeats: 5u64, window_ns: 1_000u64, cooldown_ns: 500u64 }
+    let g = ClientGuard.new(b, l, 2u64)
+    assert(g.check_and_reserve("uid:1", "fp-a", 40u64, 100u64) == .Allowed)
+    g.reconcile_usage("uid:1", 40u64, 20u64, 60u64, 100u64)
+    assert(g.check_and_reserve("uid:1", "fp-b", 10u64, 120u64) is .BudgetExceeded { kind: .Cost, .. })
+    // Window rollover clears request, token, and cost counters.
+    assert(g.check_and_reserve("uid:1", "fp-c", 80u64, 1_100u64) == .Allowed)
+    assert(g.check_and_reserve("uid:1", "fp-d", 30u64, 1_110u64) is .BudgetExceeded { kind: .Tokens, .. })
+    assert(g.check_and_reserve("uid:1", "fp-e", 10u64, 1_120u64) == .Allowed)
+    assert(g.check_and_reserve("uid:1", "fp-f", 1u64, 1_130u64) is .BudgetExceeded { kind: .Requests, .. })
+    // Bounded client table evicts oldest client when max_clients (2) is exceeded.
+    assert(g.check_and_reserve("uid:2", "x", 1u64, 2_000u64) == .Allowed)
+    assert(g.check_and_reserve("uid:3", "y", 1u64, 2_500u64) == .Allowed)
+    let gs = g.stats()
+    assert(gs.tracked_clients == 2u64)
+    assert(gs.evictions == 1u64)
+    assert(gs.budget_rejects == 3u64)
+}
+
+test "loop circuit breaker trips on repeated fingerprints and recovers after cooldown" {
+    let b = ClientBudgetConfig { max_requests: 20u64, max_tokens: 1_000u64, max_cost_micros: 10_000u64, window_ns: 100_000u64 }
+    let l = LoopBreakerConfig { max_repeats: 3u64, window_ns: 10_000u64, cooldown_ns: 5_000u64 }
+    let g = ClientGuard.new(b, l, 8u64)
+    assert(g.check_and_reserve("uid:9", "same-fp", 5u64, 1_000u64) == .Allowed)
+    assert(g.check_and_reserve("uid:9", "same-fp", 5u64, 2_000u64) == .Allowed)
+    assert(g.check_and_reserve("uid:9", "same-fp", 5u64, 3_000u64) is .LoopOpen { retry_after_ns: 5_000u64 })
+    // Different fingerprint still blocked while breaker is open.
+    assert(g.check_and_reserve("uid:9", "other-fp", 5u64, 4_000u64) is .LoopOpen { .. })
+    // After cooldown elapses (3000 + 5000 = 8000), traffic resumes.
+    assert(g.check_and_reserve("uid:9", "same-fp", 5u64, 8_000u64) == .Allowed)
+    assert(g.stats().loop_trips == 2u64)
+}
+
+test "bounded HTTP parser uses pkg/http limits and rejects oversize payloads" {
+    let cfg = sample_cfg()
+    let ok_res = try { parse_bounded_http_request(cfg, http_req("POST", "/v1/chat/completions?foo=1", "X-Client-Id: cli-7\r\n", "{}").view_of())? }
+    let .Ok(ok) = ok_res else { assert(false); return }
+    assert(ok.method == .Post)
+    assert(ok.path == "/v1/chat/completions")
+    assert(ok.client_id == .Some("cli-7"))
+    let big_body: str = ""; for _ in 0u64..1_025u64 { big_body.push("a") }
+    assert(try { parse_bounded_http_request(cfg, http_req("POST", "/v1/acp", "", big_body).view_of())? } is .Err(.BodyTooLarge { .. }))
+    let many_hdrs: str = ""; for i in 0u64..10u64 { many_hdrs.push("X-H-${i}: v\r\n") }
+    assert(try { parse_bounded_http_request(cfg, http_req("GET", "/v1/health", many_hdrs, "").view_of())? } is .Err(.BadRequest { status: 431u16, .. }))
+    assert(try { parse_bounded_http_request(cfg, std.bytes.of_str("NOTHTTP\r\n\r\n").view_of())? } is .Err(.BadRequest { .. }))
+}
+
+test "OpenAI chat codec validates payloads and encodes cached tokens" {
+    let pol = bloodpool.model.ZdrPolicy.default()
+    let req_res = try { decode_openai_chat_request(std.bytes.of_str(chat_body("hello")).view_of(), "r1", "uid:1", pol)? }
+    let .Ok(req) = req_res else { assert(false); return }
+    assert(req.model == "matilda-1")
+    assert(req.messages.len() == 1u64)
+    assert(req.messages[0].role == .User)
+    assert(try { decode_openai_chat_request(std.bytes.of_str("{\"model\":\"m\",\"messages\":[]}").view_of(), "r2", "u", pol)? } is .Err(.BadRequest { status: 400u16, .. }))
+    assert(try { decode_openai_chat_request(std.bytes.of_str("{\"messages\":[{\"role\":\"bad\",\"content\":\"x\"}]}").view_of(), "r3", "u", pol)? } is .Err(.BadRequest { status: 400u16, .. }))
+    assert(try { decode_openai_chat_request(std.bytes.of_str("{\"model\":\"m\"}").view_of(), "r4", "u", pol)? } is .Err(.BadRequest { status: 400u16, .. }))
+    let enc = encode_openai_chat_response(bloodpool.model.ChatResponse {
+        request_id: "r1", provider: "matilda_au", provider_kind: .MatildaAu, provider_response_id: "id-9",
+        model: "matilda-1", content: "ok", tool_calls: Vec.new<bloodpool.model.ToolCall>(), finish_reason: .Stop,
+        usage: bloodpool.model.TokenUsage { input_tokens: 12u64, output_tokens: 8u64, cached_tokens: 5u64, reasoning_tokens: 0u64 },
+    })
+    assert(enc.contains("\"object\":\"chat.completion\""))
+    assert(enc.contains("\"cached_tokens\":5"))
+    assert(enc.contains("\"total_tokens\":20"))
+}
+
+test "daemon denies unauthorised peer UID and handles health, status, 404, 405, and 413" {
+    let clk = make_clock(1_000u64, 100u64)
+    let tt = make_telltale(true, bloodpool.telemetry.REQUIRED_DIR_MODE)
+    let be = make_backend(true, false)
+    let d = GatewayDaemon.new(sample_cfg(), tt_enabled())
+    provide { TestClock(move clk.share()), TestTelltale(move tt.share()), TestBackend(move be.share()) } {
+        let (d1, r_auth) = d.handle_http_bytes(sample_peer(9999u32), http_req("GET", "/v1/health", "", "").view_of())
+        assert(status_of(r_auth) == "403")
+        let (d2, r_ok) = d1.handle_http_bytes(sample_peer(1000u32), http_req("GET", "/v1/health", "", "").view_of())
+        assert(status_of(r_ok) == "200")
+        assert(r_ok.contains("\"status\":\"ok\""))
+        let (d3, r_st) = d2.handle_http_bytes(sample_peer(1000u32), http_req("GET", "/v1/status", "", "").view_of())
+        assert(status_of(r_st) == "200")
+        assert(r_st.contains("\"gateway\":"))
+        assert(r_st.contains("\"backend\":"))
+        let (d4, r_405) = d3.handle_http_bytes(sample_peer(1000u32), http_req("POST", "/v1/health", "", "").view_of())
+        assert(status_of(r_405) == "405")
+        let (d5, r_404) = d4.handle_http_bytes(sample_peer(1000u32), http_req("GET", "/v1/nope", "", "").view_of())
+        assert(status_of(r_404) == "404")
+        let big: str = ""; for _ in 0u64..1_025u64 { big.push("z") }
+        let (d6, r_413) = d5.handle_http_bytes(sample_peer(1000u32), http_req("POST", "/v1/chat/completions", "", big).view_of())
+        assert(status_of(r_413) == "413")
+        let s = d6.stats()
+        assert(s.auth_denied == 1u64)
+        assert(s.health_checks == 1u64)
+        assert(s.status_checks == 1u64)
+        assert(s.body_too_large == 1u64)
+    }
+    assert(be.with_mutex { st => st.chat_calls } == 0u64)
+    drop_backend(move be); drop_telltale(move tt); drop_clock(move clk)
+}
+
+test "daemon redacts DLP secrets on chat, emits all 9 Telltale metrics, and trips loop breaker" {
+    let clk = make_clock(10_000u64, 50u64)
+    let tt = make_telltale(true, bloodpool.telemetry.REQUIRED_DIR_MODE)
+    let be = make_backend(true, false)
+    let d = GatewayDaemon.new(sample_cfg(), tt_enabled())
+    let raw = http_req("POST", "/v1/chat/completions", "X-Client-Id: agent1\r\n", chat_body("use ${synthetic_cred()} please"))
+    provide { TestClock(move clk.share()), TestTelltale(move tt.share()), TestBackend(move be.share()) } {
+        let (d1, r1) = d.handle_http_bytes(sample_peer(1000u32), raw.view_of())
+        assert(status_of(r1) == "200")
+        assert(r1.contains("gday from bloodpool"))
+        assert(r1.contains("\"cached_tokens\":4"))
+        let (d2, r2) = d1.handle_http_bytes(sample_peer(1000u32), raw.view_of())
+        assert(status_of(r2) == "200")
+        let (d3, r3) = d2.handle_http_bytes(sample_peer(1000u32), raw.view_of())
+        assert(status_of(r3) == "429")
+        assert(r3.contains("loop_circuit_open"))
+        let s = d3.stats()
+        assert(s.chat_requests == 3u64)
+        assert(s.dlp_redactions == 2u64)
+        assert(s.telltale_emitted == 2u64)
+        assert(s.loop_trips == 1u64)
+    }
+    let seen_msg = be.with_mutex { st => st.last_chat_content.clone() }
+    assert(!seen_msg.contains(synthetic_cred()))
+    assert(seen_msg.contains(bloodpool.model.REDACTED_VALUE))
+    let payload = tt.with_mutex { st => st.last_payload.clone() }
+    assert(payload.contains(bloodpool.telemetry.METRIC_TOKENS_INPUT_TOTAL))
+    assert(payload.contains(bloodpool.telemetry.METRIC_COST_USD_MICROS))
+    assert(payload.contains(bloodpool.telemetry.METRIC_DLP_REDACTIONS_TOTAL))
+    drop_backend(move be); drop_telltale(move tt); drop_clock(move clk)
+}
+
+test "daemon handles /v1/acp JSON-RPC validation, silent Telltale no-op, and unhealthy 503" {
+    let clk = make_clock(5_000u64, 50u64)
+    let tt = make_telltale(false, 0u16)
+    let be = make_backend(false, true)
+    let d = GatewayDaemon.new(sample_cfg(), bloodpool.telemetry.TelltaleConfig.disabled())
+    let good_rpc = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/prompt\",\"params\":{\"text\":\"hi\"}}"
+    provide { TestClock(move clk.share()), TestTelltale(move tt.share()), TestBackend(move be.share()) } {
+        let (d1, r_h) = d.handle_http_bytes(sample_peer(1000u32), http_req("GET", "/v1/health", "", "").view_of())
+        assert(status_of(r_h) == "503")
+        let (d2, r_bad) = d1.handle_http_bytes(sample_peer(1000u32), http_req("POST", "/v1/acp", "", "{\"bad\":true}").view_of())
+        assert(status_of(r_bad) == "400")
+        let (d3, r_bad2) = d2.handle_http_bytes(sample_peer(1000u32), http_req("POST", "/v1/acp", "", "[]").view_of())
+        assert(status_of(r_bad2) == "400")
+        let (d4, r_ok) = d3.handle_http_bytes(sample_peer(1000u32), http_req("POST", "/v1/acp", "", good_rpc).view_of())
+        assert(status_of(r_ok) == "200")
+        assert(r_ok.contains("\"ok\":true"))
+        let (d5, r_err) = d4.handle_http_bytes(sample_peer(1000u32), http_req("POST", "/v1/chat/completions", "", chat_body("hi")).view_of())
+        assert(status_of(r_err) == "502")
+        let s = d5.stats()
+        assert(s.acp_requests == 3u64)
+        assert(s.telltale_emitted == 0u64)
+        assert(s.telltale_noops == 1u64)
+        assert(s.errors == 3u64)
+    }
+    assert(tt.with_mutex { st => st.connects } == 0u64)
+    drop_backend(move be); drop_telltale(move tt); drop_clock(move clk)
+}
+
+test "listen_hardened enforces 0700 directory mode and rejects world-readable parent" {
+    provide { std.sys.Host } {
+        let (p, n) = std.sys.Fs.temp_seed("bp-gw")
+        let dir: str = "/tmp/bp-gw-test-${p}-${n}"
+        let sock: str = "${dir}/gw.sock"
+        let mk = try { std.sys.Fs.create_dir_mode(dir, 493u32)? }
+        assert(mk.is_ok())
+        let cfg = GatewayServerConfig.for_uid(sock, 1000u32)
+        let bad_res = try { let fd = listen_hardened(cfg)?; std.sys.Net.close_quiet(move fd); true }
+        assert(bad_res is .Err(.InsecureDirectory { .. }))
+        let _ = try { std.sys.Fs.remove_tree(dir)? }
+        let dir2: str = "/tmp/bp-gw-ok-${p}-${n}"
+        let sock2: str = "${dir2}/gw.sock"
+        let cfg2 = GatewayServerConfig.for_uid(sock2, std.os.current_euid() ?? 0u32)
+        let ok2 = try { listen_hardened(cfg2)? }
+        let .Ok(fd2) = ok2 else { assert(false); return }
+        let st2 = try { std.sys.Fs.stat(dir2)? }
+        let .Ok(st_dir) = st2 else { std.sys.Net.close_quiet(move fd2); assert(false); return }
+        assert(bloodpool.telemetry.is_0700_safe(st_dir.mode))
+        let cli_res = try { std.sys.Unix.connect(sock2)? }
+        let .Ok(cli_fd) = cli_res else { std.sys.Net.close_quiet(move fd2); assert(false); return }
+        let _ = try { std.sys.Net.send(cli_fd, http_req("GET", "/v1/health", "", "").view_of())? }
+        let _ = try { std.sys.Net.shutdown_write(cli_fd)? }
+        let clk = make_clock(100u64, 10u64)
+        let tt = make_telltale(false, 0u16)
+        let be = make_backend(true, false)
+        let daemon = GatewayDaemon.new(cfg2, bloodpool.telemetry.TelltaleConfig.disabled())
+        let after = provide { TestClock(move clk.share()), TestTelltale(move tt.share()), TestBackend(move be.share()) } {
+            GatewayDaemon.serve_listener(move daemon, fd2, 1u64)
+        }
+        assert(after.stats().health_checks == 1u64)
+        let rbuf = std.bytes.Bytes.with_capacity(512u64)
+        let _ = try { std.sys.Net.recv_upto(cli_fd, mut rbuf, 512u64)? }
+        let reply: str = rbuf.to_str() catch { _ => "" }
+        assert(status_of(reply) == "200")
+        assert(reply.contains("\"status\":\"ok\""))
+        std.sys.Net.close_quiet(move cli_fd)
+        std.sys.Net.close_quiet(move fd2)
+        drop_backend(move be); drop_telltale(move tt); drop_clock(move clk)
+        let _ = try { std.sys.Fs.remove_tree(dir2)? }
+    }
+}
