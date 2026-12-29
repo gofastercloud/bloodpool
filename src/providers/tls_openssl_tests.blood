@@ -1,0 +1,481 @@
+/// Deterministic unit and security regression tests for `bloodpool.providers.tls_openssl`.
+/// Proves single-session verify-BEFORE-send ordering (0 HTTP bytes sent on pin/SAN/expiry/
+/// revocation failures OR when the send peer differs from the handshake/probe peer),
+/// fail-closed production transport behaviour, optional `tls.openssl` backend selection,
+/// and Blood 0.0.26 `ClientError.status` (`Option<u16>`) mapping. Zero sleeps, zero `pub`.
+namespace bloodpool.providers
+
+struct StubTransportState {
+    next_session_id: u64 = 100u64,
+    open_count: u64 = 0u64,
+    close_count: u64 = 0u64,
+    sent_count: u64 = 0u64,
+    sent_bytes: u64 = 0u64,
+    opened_session_id: u64 = 0u64,
+    sent_session_id: u64 = 0u64,
+    closed_session_id: u64 = 0u64,
+    handshake_host: str = "",
+    handshake_port: u16 = 0u16,
+    handshake_backend: TlsBackendKind = .NativePureBlood,
+    handshake_peer: PeerCertEvidence,
+    send_peer: PeerCertEvidence,
+    reply_status: u16 = 200u16,
+    reply_body: str = "",
+}
+
+fn new_stub_state(host: str, handshake_peer: PeerCertEvidence, send_peer: PeerCertEvidence, status: u16, body: str) -> std.sync.Shared<std.sync.Mutex<StubTransportState>> {
+    std.sync.Shared.new_mutex<StubTransportState>(StubTransportState {
+        handshake_host: host.clone(), handshake_port: 443u16,
+        handshake_peer: handshake_peer.clone(), send_peer: send_peer.clone(),
+        reply_status: status, reply_body: body.clone(),
+    })
+}
+
+fn drop_stub(move s: std.sync.Shared<std.sync.Mutex<StubTransportState>>) { std.sync.Shared.release_mutex<StubTransportState>(move s) }
+
+fn ok_chat_body() -> str {
+    "{\"id\":\"mat_ok_1\",\"model\":\"matilda-au-1\",\"choices\":[{\"message\":{\"content\":\"sovereign\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4,\"prompt_tokens_details\":{\"cached_tokens\":2}}}"
+}
+
+fn ok_sse_body() -> str {
+    "data: {\"id\":\"mat_sse_1\",\"model\":\"matilda-au-1\",\"choices\":[{\"delta\":{\"content\":\"au-\"}}]}\n\ndata: {\"id\":\"mat_sse_1\",\"model\":\"matilda-au-1\",\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"prompt_tokens_details\":{\"cached_tokens\":1}}}\n\ndata: [DONE]\n\n"
+}
+
+layer StubPinnedTransport(state: std.sync.Shared<std.sync.Mutex<StubTransportState>>): PinnedTlsTransport {
+    fn open_session(host: str, port: u16, backend: TlsBackendKind, _timeout: http.ClientTimeout) -> PinnedTlsSession fails { TlsSecurityError } {
+        std.sync.Shared.with_mutex(state, { mut g =>
+            let sid: u64 = g.next_session_id; g.next_session_id = sid + 1u64
+            g.open_count = g.open_count + 1u64; g.opened_session_id = sid
+            let out_host: str = if g.handshake_host.is_empty() { host.clone() } else { g.handshake_host.clone() }
+            let out_port: u16 = if g.handshake_port == 0u16 { port } else { g.handshake_port }
+            let out_backend: TlsBackendKind = if g.handshake_host.is_empty() { backend } else { g.handshake_backend }
+            PinnedTlsSession { session_id: sid, host: out_host, port: out_port, backend: out_backend, peer: g.handshake_peer.clone() }
+        })
+    }
+    fn send_on_session(session_id: u64, binding: SessionBinding, req: http.ClientRequest) -> http.ClientResponse fails { AdapterError } {
+        let (host, actual_peer, opened_id, status, body) = std.sync.Shared.with_mutex(state, { mut g =>
+            (g.handshake_host.clone(), g.send_peer.clone(), g.opened_session_id, g.reply_status, g.reply_body.clone())
+        })
+        if session_id != opened_id { fail .TlsRejected { message: std.text.show(TlsSecurityError.SessionPeerMismatch { host, session_id }) } }
+        verify_session_binding(host, session_id, binding, actual_peer) catch { e => fail .TlsRejected { message: std.text.show(e) } }
+        std.sync.Shared.with_mutex(state, { mut g2 =>
+            g2.sent_count = g2.sent_count + 1u64; g2.sent_session_id = session_id
+            g2.sent_bytes = g2.sent_bytes + req.url.len() + req.body.len()
+        })
+        http.ClientResponse { status, headers: http.ClientHeaders.new(), body: std.bytes.of_str(body) }
+    }
+    fn close_session(session_id: u64) {
+        std.sync.Shared.with_mutex(state, { mut g => g.close_count = g.close_count + 1u64; g.closed_session_id = session_id })
+    }
+}
+
+fn stub_counts(state: std.sync.Shared<std.sync.Mutex<StubTransportState>>) -> (u64, u64, u64, u64, u64, u64) {
+    std.sync.Shared.with_mutex(state, { mut g => (g.open_count, g.close_count, g.sent_count, g.sent_bytes, g.opened_session_id, g.sent_session_id) })
+}
+
+fn make_probe_str(a: str, b: str) -> str {
+    let s: str = a.clone(); s.push("-"); s.push(b); s
+}
+
+fn matilda_cfg(endpoint: str) -> HttpAdapterConfig {
+    HttpAdapterConfig {
+        name: "matilda-au-test", kind: .MatildaAu, endpoint: endpoint.clone(), model: "matilda-au-1",
+        extra_headers: Map.new<str, str>(), residency: .Au, zero_retention: true, no_training: true,
+        connect_timeout_ms: 2_000u64, first_token_timeout_ms: 5_000u64,
+        request_timeout_ms: 15_000u64, idle_timeout_ms: 5_000u64,
+        max_redirects: 0u32, max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+    }
+}
+
+fn matilda_req(id: str, stream: bool) -> bloodpool.model.ChatRequest {
+    bloodpool.model.ChatRequest {
+        request_id: id.clone(), model: "matilda-au-1",
+        messages: [bloodpool.model.Message { role: .User, content: "ping" }],
+        system_prompt: .None, tools: Vec.new<bloodpool.model.ToolDefinition>(),
+        max_tokens: .Some(32u64), temperature: .None, stream,
+    }
+}
+
+fn matilda_egress(host: str) -> bloodpool.security.EgressPolicy {
+    bloodpool.security.EgressPolicy {
+        allowed_hosts: [host.clone()], zdr: bloodpool.model.ZdrPolicy.strict_au(),
+        allow_loopback: true, require_https: false,
+    }
+}
+
+fn sample_leaf_der() -> Vec<u8> { std.bytes.of_str("synthetic-leaf-cert-der-v1") }
+fn sample_spki_der() -> Vec<u8> { std.bytes.of_str("synthetic-spki-der-v1") }
+fn sample_spki_hash() -> [u8; 32] { std.crypto.sha256(sample_spki_der().view_of()) }
+fn sample_leaf_hash() -> [u8; 32] { std.crypto.sha256(sample_leaf_der().view_of()) }
+fn other_pin_hash() -> [u8; 32] { std.crypto.sha256(std.bytes.of_str("completely-different-spki")) }
+
+fn valid_evidence(host: str) -> PeerCertEvidence {
+    PeerCertEvidence {
+        tls_version: .Tls13, tls_legacy: false, leaf_der: sample_leaf_der(), spki_der: sample_spki_der(),
+        serial_hex: "0A:1B:2C:3D", san_dns: [host.clone()], san_ips: Vec.new<str>(),
+        not_before_unix: 1_700_000_000i64, not_after_unix: 1_900_000_000i64, revocation: .Good,
+    }
+}
+
+test "CTO pin-order fix: mismatched pin sends 0 bytes and closes session in execute_pinned_chat" {
+    let cfg = matilda_cfg("https://matilda.example.test")
+    let req = matilda_req("pin-miss-1", false)
+    let policy = matilda_egress("matilda.example.test")
+    let tls_cfg = TlsBackendConfig.for_matilda_au([other_pin_hash()], false, false)
+    let auth_val: str = make_probe_str("auprobe", "7741sigma")
+    let cred_opt: Option<bloodpool.model.SecretCredential> = .Some(bloodpool.model.SecretCredential.from_str("matilda-au-test", auth_val))
+    defer { if move cred_opt is .Some(c) { bloodpool.model.SecretCredential.wipe(move c) } }
+    let dedup = ResponseIdDedup.new(8u64)
+    let ev = valid_evidence("matilda.example.test")
+    let st = new_stub_state("matilda.example.test", ev.clone(), ev, 200u16, ok_chat_body()); defer drop_stub(move st)
+
+    let rejected_pin: bool = provide { StubPinnedTransport(st) } {
+        try {
+            let _ = execute_pinned_chat(cfg, req, cred_opt, policy, tls_cfg, 1_750_000_000i64, mut dedup)?
+            false
+        } catch {
+            AdapterError.TlsRejected { message } => message.contains("PinMismatch") && !message.contains(auth_val),
+            _ => false,
+        }
+    }
+    let (opens, closes, sents, bytes, _, _) = stub_counts(st)
+    assert(rejected_pin)
+    assert(opens == 1u64 && closes == 1u64 && sents == 0u64 && bytes == 0u64)
+}
+
+test "CTO pin-order fix: execute_pinned_http sends 0 bytes on mismatched pin even with auth header" {
+    let auth_sample: str = make_probe_str("hdrsample", "9923kappa")
+    let http_req = http.ClientRequest.post("https://matilda.example.test/v1/chat/completions")
+        .with_json_body("{\"model\":\"m\"}")
+        .with_header("Authorization", "Scheme ${auth_sample}")?
+    let ep = bloodpool.security.ValidatedEndpoint {
+        scheme: "https", host: "matilda.example.test", port: 443u16, is_https: true, is_loopback: false,
+    }
+    let tls_cfg = TlsBackendConfig.for_llm_https([other_pin_hash()])
+    let ev = valid_evidence("matilda.example.test")
+    let st = new_stub_state("matilda.example.test", ev.clone(), ev, 200u16, ok_chat_body()); defer drop_stub(move st)
+
+    let rejected: bool = provide { StubPinnedTransport(st) } {
+        try {
+            let _ = execute_pinned_http(http_req, tls_cfg, ep, 1_750_000_000i64)?
+            false
+        } catch {
+            AdapterError.TlsRejected { message } => message.contains("PinMismatch") && !message.contains(auth_sample),
+            _ => false,
+        }
+    }
+    let (opens, closes, sents, bytes, _, _) = stub_counts(st)
+    assert(rejected)
+    assert(opens == 1u64 && closes == 1u64 && sents == 0u64 && bytes == 0u64)
+}
+
+test "split-peer MITM: send peer differing from handshake peer sends 0 bytes and leaks no credential" {
+    let cfg = matilda_cfg("https://matilda.example.test")
+    let policy = matilda_egress("matilda.example.test")
+    let tls_cfg = TlsBackendConfig.for_matilda_au([sample_spki_hash()], false, false)
+    let auth_val: str = make_probe_str("splitprobe", "5182theta")
+    let cred_opt: Option<bloodpool.model.SecretCredential> = .Some(bloodpool.model.SecretCredential.from_str("matilda-au-test", auth_val))
+    defer { if move cred_opt is .Some(c) { bloodpool.model.SecretCredential.wipe(move c) } }
+
+    let good_ev = valid_evidence("matilda.example.test")
+    let swapped_spki = valid_evidence("matilda.example.test")
+    swapped_spki.spki_der = std.bytes.of_str("attacker-rebound-spki-der")
+    let st1 = new_stub_state("matilda.example.test", good_ev.clone(), swapped_spki, 200u16, ok_chat_body()); defer drop_stub(move st1)
+    let dedup1 = ResponseIdDedup.new(4u64)
+    let rej_chat: bool = provide { StubPinnedTransport(st1) } {
+        try {
+            let _ = execute_pinned_chat(cfg, matilda_req("split-1", false), cred_opt, policy, tls_cfg, 1_750_000_000i64, mut dedup1)?
+            false
+        } catch {
+            AdapterError.TlsRejected { message } => message.contains("SessionPeerMismatch") && !message.contains(auth_val),
+            _ => false,
+        }
+    }
+    let (o1, c1, s1, b1, _, _) = stub_counts(st1)
+    assert(rej_chat && o1 == 1u64 && c1 == 1u64 && s1 == 0u64 && b1 == 0u64)
+
+    let swapped_leaf = valid_evidence("matilda.example.test")
+    swapped_leaf.leaf_der = std.bytes.of_str("attacker-swapped-leaf-der")
+    let st2 = new_stub_state("matilda.example.test", good_ev.clone(), swapped_leaf, 200u16, ok_chat_body()); defer drop_stub(move st2)
+    let http_req = http.ClientRequest.post("https://matilda.example.test/v1/chat/completions")
+        .with_json_body("{\"model\":\"m\"}")
+        .with_header("Authorization", "Scheme ${auth_val}")?
+    let ep = bloodpool.security.ValidatedEndpoint { scheme: "https", host: "matilda.example.test", port: 443u16, is_https: true, is_loopback: false }
+    let rej_http: bool = provide { StubPinnedTransport(st2) } {
+        try {
+            let _ = execute_pinned_http(http_req, tls_cfg, ep, 1_750_000_000i64)?
+            false
+        } catch {
+            AdapterError.TlsRejected { message } => message.contains("SessionPeerMismatch") && !message.contains(auth_val),
+            _ => false,
+        }
+    }
+    let (o2, c2, s2, b2, _, _) = stub_counts(st2)
+    assert(rej_http && o2 == 1u64 && c2 == 1u64 && s2 == 0u64 && b2 == 0u64)
+
+    // Session host mismatch between requested endpoint and opened session fails closed.
+    let st3 = new_stub_state("other.example.test", good_ev.clone(), good_ev.clone(), 200u16, ok_chat_body()); defer drop_stub(move st3)
+    let dedup3 = ResponseIdDedup.new(4u64)
+    let rej_host: bool = provide { StubPinnedTransport(st3) } {
+        try {
+            let _ = execute_pinned_chat(cfg, matilda_req("split-host", false), cred_opt, policy, tls_cfg, 1_750_000_000i64, mut dedup3)?
+            false
+        } catch { AdapterError.TlsRejected { message } => message.contains("SessionPeerMismatch"), _ => false }
+    }
+    let (o3, c3, s3, b3, _, _) = stub_counts(st3)
+    assert(rej_host && o3 == 1u64 && c3 == 1u64 && s3 == 0u64 && b3 == 0u64)
+
+    // Direct session_id binding mismatch check.
+    let bad_binding = SessionBinding { session_id: 999u64, spki_sha256: sample_spki_hash(), leaf_sha256: sample_leaf_hash() }
+    let rej_sid: bool = try {
+        verify_session_binding("matilda.example.test", 100u64, bad_binding, good_ev)?
+        false
+    } catch { TlsSecurityError.SessionPeerMismatch { session_id: 100u64, .. } => true, _ => false }
+    assert(rej_sid)
+}
+
+test "single-session happy path reuses verified session for JSON, SSE streaming, and rejects redirects" {
+    let cfg = matilda_cfg("https://matilda.example.test")
+    let policy = matilda_egress("matilda.example.test")
+    let tls_cfg = TlsBackendConfig.for_matilda_au([sample_spki_hash()], false, false)
+    let no_cred: Option<bloodpool.model.SecretCredential> = .None
+    defer { if move no_cred is .Some(c) { bloodpool.model.SecretCredential.wipe(move c) } }
+    let ev = valid_evidence("matilda.example.test")
+
+    let st_json = new_stub_state("matilda.example.test", ev.clone(), ev.clone(), 200u16, ok_chat_body()); defer drop_stub(move st_json)
+    let dedup = ResponseIdDedup.new(4u64)
+    let out_json = provide { StubPinnedTransport(st_json) } {
+        execute_pinned_chat(cfg, matilda_req("ok-json", false), no_cred, policy, tls_cfg, 1_750_000_000i64, mut dedup)?
+    }
+    let (oj, cj, sj, bj, oidj, sidj) = stub_counts(st_json)
+    assert(oj == 1u64 && cj == 1u64 && sj == 1u64 && bj > 0u64 && oidj == sidj)
+    assert(out_json.verified_peer.session_id == oidj && out_json.verified_peer.verified_before_send)
+    assert(out_json.outcome.response.content == "sovereign" && !out_json.outcome.duplicate_response_id)
+
+    let st_sse = new_stub_state("matilda.example.test", ev.clone(), ev.clone(), 200u16, ok_sse_body()); defer drop_stub(move st_sse)
+    let out_sse = provide { StubPinnedTransport(st_sse) } {
+        execute_pinned_chat(cfg, matilda_req("ok-sse", true), no_cred, policy, tls_cfg, 1_750_000_000i64, mut dedup)?
+    }
+    let (os, cs, ss, _, oids, sids) = stub_counts(st_sse)
+    assert(os == 1u64 && cs == 1u64 && ss == 1u64 && oids == sids)
+    assert(out_sse.outcome.response.content == "au-ok" && out_sse.outcome.response.usage.cached_tokens == 1u64)
+
+    let st_redir = new_stub_state("matilda.example.test", ev.clone(), ev, 302u16, ""); defer drop_stub(move st_redir)
+    let redir_rej: bool = provide { StubPinnedTransport(st_redir) } {
+        try {
+            let _ = execute_pinned_chat(cfg, matilda_req("redir-1", false), no_cred, policy, tls_cfg, 1_750_000_000i64, mut dedup)?
+            false
+        } catch { AdapterError.RedirectForbidden { status: 302u16, .. } => true, _ => false }
+    }
+    assert(redir_rej)
+}
+
+test "execute_pinned_http blocks URL/endpoint mismatch and FailClosed production layer never sends" {
+    let ep = bloodpool.security.ValidatedEndpoint { scheme: "https", host: "matilda.example.test", port: 443u16, is_https: true, is_loopback: false }
+    let tls_cfg = TlsBackendConfig.for_llm_https([sample_spki_hash()])
+    let ev = valid_evidence("matilda.example.test")
+    let st = new_stub_state("matilda.example.test", ev.clone(), ev, 200u16, ok_chat_body()); defer drop_stub(move st)
+    let evil_req = http.ClientRequest.post("https://evil.example.test/v1/chat/completions").with_json_body("{}")
+
+    let mismatch_rej: bool = provide { StubPinnedTransport(st) } {
+        try {
+            let _ = execute_pinned_http(evil_req, tls_cfg, ep, 1_750_000_000i64)?
+            false
+        } catch { AdapterError.EgressDenied { .. } => true, _ => false }
+    }
+    let (om, cm, sm, bm, _, _) = stub_counts(st)
+    assert(mismatch_rej && om == 0u64 && cm == 0u64 && sm == 0u64 && bm == 0u64)
+
+    let ok_req = http.ClientRequest.post("https://matilda.example.test/v1/chat/completions").with_json_body("{}")
+    let fc_rej: bool = provide { PinnedTlsTransport.FailClosed } {
+        try {
+            let _ = execute_pinned_http(ok_req, tls_cfg, ep, 1_750_000_000i64)?
+            false
+        } catch { AdapterError.TlsRejected { message } => message.contains("BackendUnavailable"), _ => false }
+    }
+    assert(fc_rej)
+}
+
+test "SAN mismatch, expiry, not-yet-valid, revocation, and weak TLS all send 0 request bytes" {
+    let cfg = matilda_cfg("https://matilda.example.test")
+    let req = matilda_req("preflight-neg", false)
+    let policy = matilda_egress("matilda.example.test")
+    let tls_cfg = TlsBackendConfig.for_matilda_au([sample_spki_hash()], false, false)
+    let now_ok: i64 = 1_750_000_000i64
+
+    let bad_san = valid_evidence("other.example.test")
+    let expired = valid_evidence("matilda.example.test"); expired.not_after_unix = now_ok - 1i64
+    let future = valid_evidence("matilda.example.test"); future.not_before_unix = now_ok + 10i64
+    let inverted = valid_evidence("matilda.example.test"); inverted.not_after_unix = inverted.not_before_unix - 1i64
+    let revoked_ocsp = valid_evidence("matilda.example.test"); revoked_ocsp.revocation = .Revoked { reason: "compromised" }
+    let unknown_rev = valid_evidence("matilda.example.test"); unknown_rev.revocation = .Unknown
+    let weak_tls12 = valid_evidence("matilda.example.test"); weak_tls12.tls_version = .Tls12
+    let legacy_tls = valid_evidence("matilda.example.test"); legacy_tls.tls_legacy = true
+    let empty_cert = valid_evidence("matilda.example.test"); empty_cert.leaf_der = Vec.new<u8>()
+
+    let cases: Vec<(PeerCertEvidence, str)> = [
+        (bad_san, "SanMismatch"), (expired, "CertExpired"), (future, "CertNotYetValid"),
+        (inverted, "InvalidValidity"), (revoked_ocsp, "CertRevoked"), (unknown_rev, "RevocationUnknown"),
+        (weak_tls12, "WeakTlsVersion"), (legacy_tls, "WeakTlsVersion"), (empty_cert, "EmptyPeerCertificate"),
+    ]
+    let no_cred: Option<bloodpool.model.SecretCredential> = .None
+    defer { if move no_cred is .Some(c) { bloodpool.model.SecretCredential.wipe(move c) } }
+
+    for (ev, expected_tag) in cases {
+        let dedup = ResponseIdDedup.new(4u64)
+        let st = new_stub_state("matilda.example.test", ev.clone(), ev, 200u16, ok_chat_body()); defer drop_stub(move st)
+        let matched: bool = provide { StubPinnedTransport(st) } {
+            try {
+                let _ = execute_pinned_chat(cfg, req, no_cred, policy, tls_cfg, now_ok, mut dedup)?
+                false
+            } catch { AdapterError.TlsRejected { message } => message.contains(expected_tag), _ => false }
+        }
+        let (opens, closes, sents, bytes, _, _) = stub_counts(st)
+        assert(matched && opens == 1u64 && closes == 1u64 && sents == 0u64 && bytes == 0u64)
+    }
+
+    let rev_leaf_cfg = TlsBackendConfig.for_matilda_au([sample_spki_hash()], false, false)
+    rev_leaf_cfg.revocation.revoked_cert_hashes.push(sample_leaf_hash())
+    assert(try { let _ = verify_peer_evidence(rev_leaf_cfg, .NativePureBlood, "matilda.example.test", valid_evidence("matilda.example.test"), now_ok)?; false } catch { TlsSecurityError.CertRevoked { .. } => true, _ => false })
+
+    let rev_spki_cfg = TlsBackendConfig.for_matilda_au([sample_spki_hash()], false, false)
+    rev_spki_cfg.revocation.revoked_spki_hashes.push(sample_spki_hash())
+    assert(try { let _ = verify_peer_evidence(rev_spki_cfg, .NativePureBlood, "matilda.example.test", valid_evidence("matilda.example.test"), now_ok)?; false } catch { TlsSecurityError.CertRevoked { .. } => true, _ => false })
+
+    let rev_ser_cfg = TlsBackendConfig.for_matilda_au([sample_spki_hash()], false, false)
+    rev_ser_cfg.revocation.revoked_serials.push("0a1b2c3d")
+    assert(try { let _ = verify_peer_evidence(rev_ser_cfg, .NativePureBlood, "matilda.example.test", valid_evidence("matilda.example.test"), now_ok)?; false } catch { TlsSecurityError.CertRevoked { .. } => true, _ => false })
+}
+
+test "optional tls.openssl backend fails closed when unavailable and supports explicit opt-in fallback" {
+    let cfg = matilda_cfg("https://matilda.example.test")
+    let req = matilda_req("backend-1", false)
+    let policy = matilda_egress("matilda.example.test")
+    let no_cred: Option<bloodpool.model.SecretCredential> = .None
+    defer { if move no_cred is .Some(c) { bloodpool.model.SecretCredential.wipe(move c) } }
+    let ev = valid_evidence("matilda.example.test")
+
+    let unavail_cfg = TlsBackendConfig.for_matilda_au([sample_spki_hash()], true, false)
+    let st1 = new_stub_state("matilda.example.test", ev.clone(), ev.clone(), 200u16, ok_chat_body()); defer drop_stub(move st1)
+    let dedup1 = ResponseIdDedup.new(4u64)
+    let fail_closed: bool = provide { StubPinnedTransport(st1) } {
+        try {
+            let _ = execute_pinned_chat(cfg, req, no_cred, policy, unavail_cfg, 1_750_000_000i64, mut dedup1)?
+            false
+        } catch { AdapterError.TlsRejected { message } => message.contains("BackendUnavailable"), _ => false }
+    }
+    let (o1, c1, s1, b1, _, _) = stub_counts(st1)
+    assert(fail_closed && o1 == 0u64 && c1 == 0u64 && s1 == 0u64 && b1 == 0u64)
+
+    let fallback_cfg = unavail_cfg.clone(); fallback_cfg.fallback_to_native = true
+    let st2 = new_stub_state("matilda.example.test", ev.clone(), ev.clone(), 200u16, ok_chat_body()); defer drop_stub(move st2)
+    let dedup2 = ResponseIdDedup.new(4u64)
+    let fb_out = provide { StubPinnedTransport(st2) } {
+        execute_pinned_chat(cfg, req, no_cred, policy, fallback_cfg, 1_750_000_000i64, mut dedup2)?
+    }
+    let (o2, c2, s2, _, oid2, sid2) = stub_counts(st2)
+    assert(fb_out.verified_peer.backend == .NativePureBlood && fb_out.verified_peer.verified_before_send)
+    assert(fb_out.outcome.response.content == "sovereign" && o2 == 1u64 && c2 == 1u64 && s2 == 1u64 && oid2 == sid2)
+
+    let enabled_cfg = TlsBackendConfig.for_matilda_au([sample_spki_hash()], true, true)
+    assert(resolve_tls_backend(enabled_cfg)? == .OpenSslOptional)
+    let st3 = new_stub_state("matilda.example.test", ev.clone(), ev, 200u16, ok_chat_body()); defer drop_stub(move st3)
+    std.sync.Shared.with_mutex(st3, { mut g3 => g3.handshake_backend = .OpenSslOptional })
+    let dedup3 = ResponseIdDedup.new(4u64)
+    let enabled_out = provide { StubPinnedTransport(st3) } {
+        execute_pinned_chat(cfg, req, no_cred, policy, enabled_cfg, 1_750_000_000i64, mut dedup3)?
+    }
+    assert(enabled_out.verified_peer.backend == .OpenSslOptional)
+    assert(enabled_out.verified_peer.spki_sha256_hex == std.enc.hex_32(sample_spki_hash()))
+}
+
+test "Matilda AU enforces HTTPS and mandatory pins, and pin parser supports hex and base64" {
+    let hex_pin: str = std.enc.hex_32(sample_spki_hash())
+    let b64_pin: str = "sha256/${std.enc.base64_str(sample_spki_hash()[0..32], std.enc.Base64.Standard)}"
+    assert(parse_sha256_pin(hex_pin)? == sample_spki_hash())
+    assert(parse_sha256_pin("sha256:${hex_pin}")? == sample_spki_hash())
+    assert(parse_sha256_pin(b64_pin)? == sample_spki_hash())
+    assert(try { let _ = parse_sha256_pin("")?; false } catch { TlsSecurityError.InvalidPin { .. } => true, _ => false })
+    assert(try { let _ = parse_sha256_pin("abcd")?; false } catch { TlsSecurityError.InvalidPin { .. } => true, _ => false })
+    assert(try { let _ = parse_sha256_pin("sha256/!!!")?; false } catch { TlsSecurityError.InvalidPin { .. } => true, _ => false })
+
+    let no_cred: Option<bloodpool.model.SecretCredential> = .None
+    defer { if move no_cred is .Some(c) { bloodpool.model.SecretCredential.wipe(move c) } }
+    let dedup = ResponseIdDedup.new(4u64)
+    let ev1 = valid_evidence("127.0.0.1")
+    let st1 = new_stub_state("127.0.0.1", ev1.clone(), ev1, 200u16, ok_chat_body()); defer drop_stub(move st1)
+    let https_rej: bool = provide { StubPinnedTransport(st1) } {
+        try {
+            let _ = execute_pinned_chat(matilda_cfg("http://127.0.0.1:8080"), matilda_req("plain-au", false), no_cred, matilda_egress("127.0.0.1"), TlsBackendConfig.for_matilda_au([sample_spki_hash()], false, false), 1_750_000_000i64, mut dedup)?
+            false
+        } catch { AdapterError.TlsRejected { message } => message.contains("HttpsRequired"), _ => false }
+    }
+    let (o1, _, s1, b1, _, _) = stub_counts(st1)
+    assert(https_rej && o1 == 0u64 && s1 == 0u64 && b1 == 0u64)
+
+    let ev2 = valid_evidence("matilda.example.test")
+    let st2 = new_stub_state("matilda.example.test", ev2.clone(), ev2, 200u16, ok_chat_body()); defer drop_stub(move st2)
+    let pin_req_rej: bool = provide { StubPinnedTransport(st2) } {
+        try {
+            let _ = execute_pinned_chat(matilda_cfg("https://matilda.example.test"), matilda_req("nopin-au", false), no_cred, matilda_egress("matilda.example.test"), TlsBackendConfig.for_matilda_au(Vec.new<[u8; 32]>(), false, false), 1_750_000_000i64, mut dedup)?
+            false
+        } catch { AdapterError.TlsRejected { message } => message.contains("PinRequired"), _ => false }
+    }
+    let (o2, _, s2, b2, _, _) = stub_counts(st2)
+    assert(pin_req_rej && o2 == 0u64 && s2 == 0u64 && b2 == 0u64)
+
+    let leaf_mode_cfg = TlsBackendConfig.for_llm_https([sample_leaf_hash()]); leaf_mode_cfg.pin_policy.mode = .LeafSha256
+    assert(verify_peer_evidence(leaf_mode_cfg, .NativePureBlood, "matilda.example.test", valid_evidence("matilda.example.test"), 1_750_000_000i64)?.verified_before_send)
+    let either_mode_cfg = TlsBackendConfig.for_llm_https([sample_leaf_hash()]); either_mode_cfg.pin_policy.mode = .SpkiOrLeafSha256
+    assert(verify_peer_evidence(either_mode_cfg, .NativePureBlood, "matilda.example.test", valid_evidence("matilda.example.test"), 1_750_000_000i64)?.verified_before_send)
+    let disabled_cfg = TlsBackendConfig.for_llm_https(Vec.new<[u8; 32]>()); disabled_cfg.pin_policy = CertPinPolicy.disabled()
+    assert(verify_peer_evidence(disabled_cfg, .NativePureBlood, "matilda.example.test", valid_evidence("matilda.example.test"), 1_750_000_000i64)?.verified_before_send)
+}
+
+test "RFC 6125 wildcard SAN matching and IP literal SAN checks" {
+    let now_ok: i64 = 1_750_000_000i64
+    let tls_cfg = TlsBackendConfig.for_llm_https([sample_spki_hash()])
+    let wc_ev = valid_evidence("*.example.test")
+    assert(verify_peer_evidence(tls_cfg, .NativePureBlood, "API.Example.Test.", wc_ev, now_ok)?.host == "API.Example.Test.")
+    assert(try { let _ = verify_peer_evidence(tls_cfg, .NativePureBlood, "example.test", wc_ev, now_ok)?; false } catch { TlsSecurityError.SanMismatch { .. } => true, _ => false })
+    assert(try { let _ = verify_peer_evidence(tls_cfg, .NativePureBlood, "a.b.example.test", wc_ev, now_ok)?; false } catch { TlsSecurityError.SanMismatch { .. } => true, _ => false })
+    let bad_wc_ev = valid_evidence("a*.example.test")
+    assert(try { let _ = verify_peer_evidence(tls_cfg, .NativePureBlood, "api.example.test", bad_wc_ev, now_ok)?; false } catch { TlsSecurityError.SanMismatch { .. } => true, _ => false })
+    let ip_ev = valid_evidence("not-an-ip.test"); ip_ev.san_ips.push("203.0.113.10")
+    assert(verify_peer_evidence(tls_cfg, .NativePureBlood, "203.0.113.10", ip_ev, now_ok)?.verified_before_send)
+    assert(try { let _ = verify_peer_evidence(tls_cfg, .NativePureBlood, "203.0.113.11", ip_ev, now_ok)?; false } catch { TlsSecurityError.SanMismatch { .. } => true, _ => false })
+}
+
+test "map_http_client_error respects Blood 0.0.26 ClientError.status Option<u16>" {
+    let hdrs = http.ClientHeaders.new()
+    hdrs.set("retry-after", "5") catch { _ => () }
+    let zero_err = http.ClientError.Response {
+        method: http.Method.Post, url: "https://matilda.example.test",
+        status: 0u16, headers: hdrs.clone(), body: Vec.new<u8>(), kind: http.ResponseError.Malformed { detail: "empty" },
+    }
+    assert(http.ClientError.status(zero_err).is_none())
+    assert(match map_http_client_error(zero_err) { AdapterError.Transport { .. } => true, _ => false })
+
+    let err_503 = http.ClientError.Response {
+        method: http.Method.Post, url: "https://matilda.example.test",
+        status: 503u16, headers: hdrs, body: std.bytes.of_str("down for ops@example.com"), kind: http.ResponseError.Status,
+    }
+    assert(http.ClientError.status(err_503) == .Some(503u16))
+    assert(match map_http_client_error(err_503) {
+        AdapterError.HttpStatus { status: 503u16, message, retry_after } => retry_after == .Some("5") && !message.contains("ops@example.com"),
+        _ => false,
+    })
+
+    let req_timeout = http.ClientError.Request {
+        method: http.Method.Post, url: "https://matilda.example.test",
+        kind: http.RequestError.Timeout { phase: http.TimeoutPhase.Connect },
+    }
+    assert(http.ClientError.status(req_timeout).is_none())
+    assert(match map_http_client_error(req_timeout) { AdapterError.Timeout { .. } => true, _ => false })
+
+    let req_redir = http.ClientError.Request {
+        method: http.Method.Post, url: "https://matilda.example.test",
+        kind: http.RequestError.TooManyRedirects { max: 0u8 },
+    }
+    assert(match map_http_client_error(req_redir) { AdapterError.RedirectForbidden { status: 302u16, .. } => true, _ => false })
+}

@@ -15,6 +15,7 @@ pub enum AdapterError {
     RedirectForbidden { status: u16, url: str }, EgressDenied { message: str },
     HttpStatus { status: u16, message: str, retry_after: Option<str> }, Transport { message: str },
     Timeout { phase: str }, SseParse { message: str }, ProtocolDecode { message: str }, ResponseTooLarge { limit: u64 },
+    TlsRejected { message: str },
 }
 
 /// Configuration for a direct HTTP/SSE provider adapter.
@@ -387,21 +388,43 @@ priv fn redact_error_snippet(body: [u8]) -> str {
     let take: u64 = if body.len() > ERROR_BODY_SNIPPET_MAX { ERROR_BODY_SNIPPET_MAX } else { body.len() }
     bloodpool.security.redact_text(std.text.from_utf8_slice(body[0..take]) catch { _ => "" }).text
 }
-priv fn map_client_err(e: http.ClientError) -> AdapterError {
+/// Maps `http.ClientError` to [[AdapterError]] using Blood 0.0.26 `ClientError.status`
+/// (`Option<u16>`, `None` for request errors and status-less `status == 0` responses).
+pub fn map_http_client_error(e: http.ClientError) -> AdapterError {
+    let opt_status: Option<u16> = http.ClientError.status(e)
     match e {
         .Request { url, kind, .. } => match kind { .TooManyRedirects { .. } => .RedirectForbidden { status: 302u16, url: url.clone() }, .Timeout { phase } => .Timeout { phase: std.text.show(phase) }, other => .Transport { message: std.text.show(other) } },
-        .Response { status, headers, body, .. } => .HttpStatus { status, message: redact_error_snippet(body.view_of()), retry_after: headers.get("retry-after") },
+        .Response { headers, body, kind, .. } => match opt_status {
+            .Some(status) => .HttpStatus { status, message: redact_error_snippet(body.view_of()), retry_after: headers.get("retry-after") },
+            .None => .Transport { message: std.text.show(kind) },
+        },
     }
 }
 priv fn read_opened_bytes(move handle: http.BodyHandle, max_bytes: u64) -> Vec<u8> needs { http.Client } fails { AdapterError } {
     defer http.Client.close_body_quiet(move handle)
     let out: Vec<u8> = Vec.new<u8>()
     loop {
-        let chunk: http.ClientBodyChunk = http.Client.read_body(mut handle, http.CLIENT_READ_CHUNK_BYTES) catch { e => fail map_client_err(e) }
+        let chunk: http.ClientBodyChunk = http.Client.read_body(mut handle, http.CLIENT_READ_CHUNK_BYTES) catch { e => fail map_http_client_error(e) }
         if out.len() + chunk.data.len() > max_bytes { fail .ResponseTooLarge { limit: max_bytes } }
         out.push_bytes(chunk.data.view_of()); if chunk.done { break }
     }
     out
+}
+
+/// Decodes a non-streaming JSON or streaming SSE/NDJSON `http.ClientResponse` after
+/// rejecting redirects and non-2xx responses with redacted error snippets.
+pub fn decode_http_response(
+    cfg: HttpAdapterConfig, request_id: str, target_url: str, stream: bool,
+    resp: http.ClientResponse, mut dedup: ResponseIdDedup,
+) -> AdapterOutcome fails { AdapterError } {
+    if http.is_redirect(resp.status) { fail .RedirectForbidden { status: resp.status, url: target_url.clone() } }
+    if !resp.is_ok() { fail .HttpStatus { status: resp.status, message: redact_error_snippet(resp.body.view_of()), retry_after: resp.header("retry-after") } }
+    if !stream {
+        let chat = parse_json_response(cfg, request_id, resp.text() catch { e => fail map_http_client_error(e) }, 0u64, 0u64)?
+        return AdapterOutcome { response: chat, events: Vec.new<bloodpool.model.StreamEvent>(), duplicate_response_id: !dedup.check_and_record(chat.provider_response_id), duplicate_stream_chunks: 0u64 }
+    }
+    let (chat, events, dup_chunks) = if cfg.kind == .Ollama { parse_ndjson_bytes(cfg, request_id, resp.body.view_of())? } else { parse_sse_bytes(cfg, request_id, resp.body.view_of())? }
+    AdapterOutcome { response: chat, events, duplicate_response_id: !dedup.check_and_record(chat.provider_response_id), duplicate_stream_chunks: dup_chunks }
 }
 
 /// Executes a chat completion or SSE/NDJSON streaming request over `pkg/http`.
@@ -416,13 +439,10 @@ pub fn execute_chat(
     bloodpool.security.validate_egress(policy, target_url, cred.is_some(), cfg.residency, cfg.zero_retention, cfg.no_training) catch { e => fail .EgressDenied { message: std.text.show(e) } }
     let http_req: http.ClientRequest = build_http_request(cfg, req, cred)?
     if !req.stream {
-        let resp: http.ClientResponse = http.execute_with_redirects(http_req, adapter_redirect_config()) catch { e => fail map_client_err(e) }
-        if http.is_redirect(resp.status) { fail .RedirectForbidden { status: resp.status, url: target_url } }
-        if !resp.is_ok() { fail .HttpStatus { status: resp.status, message: redact_error_snippet(resp.body.view_of()), retry_after: resp.header("retry-after") } }
-        let chat = parse_json_response(cfg, req.request_id, resp.text() catch { e => fail map_client_err(e) }, 0u64, 0u64)?
-        return AdapterOutcome { response: chat, events: Vec.new<bloodpool.model.StreamEvent>(), duplicate_response_id: !dedup.check_and_record(chat.provider_response_id), duplicate_stream_chunks: 0u64 }
+        let resp: http.ClientResponse = http.execute_with_redirects(http_req, adapter_redirect_config()) catch { e => fail map_http_client_error(e) }
+        return decode_http_response(cfg, req.request_id, target_url, false, resp, mut dedup)?
     }
-    let (status, headers, handle) = http.OpenedResponse.into_parts(move (http.Client.open(http_req) catch { e => fail map_client_err(e) }))
+    let (status, headers, handle) = http.OpenedResponse.into_parts(move (http.Client.open(http_req) catch { e => fail map_http_client_error(e) }))
     if http.is_redirect(status) { http.Client.close_body_quiet(move handle); fail .RedirectForbidden { status, url: target_url } }
     if status < 200u16 || status >= 300u16 { let err_body = read_opened_bytes(move handle, ERROR_BODY_SNIPPET_MAX) catch { _ => Vec.new<u8>() }; fail .HttpStatus { status, message: redact_error_snippet(err_body.view_of()), retry_after: headers.get("retry-after") } }
     let raw: Vec<u8> = read_opened_bytes(move handle, cfg.max_response_bytes)?

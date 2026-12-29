@@ -1,0 +1,431 @@
+/// Optional `tls.openssl` backend selection and strict fail-closed, single-session
+/// pinned TLS transport for outbound LLM and Matilda Code (AU) HTTPS adapters.
+///
+/// Opens ONE TLS session via [[PinnedTlsTransport.open_session]], verifies TLS version,
+/// validity window, RFC 6125 SAN match, revocation, and constant-time certificate pin on
+/// THAT session's peer evidence STRICTLY BEFORE materialising credentials or sending any
+/// HTTP bytes, and transmits only over the same `session_id` bound via [[SessionBinding]].
+///
+/// Blood `0.0.26` limitation: neither `http.Client.Live` nor `tls.Tls` (including optional
+/// Linux OpenSSL 3 `tls.openssl.Live`) exposes peer certificate DER/SPKI/SAN or accepts a
+/// pre-handshaked session for HTTP sends. [[PinnedTlsTransport.FailClosed]] therefore fails
+/// closed rather than silently downgrading to an unpinned `http.Client` connection.
+namespace bloodpool.providers
+
+/// Selectable TLS backend for outbound provider connections.
+@derive(Copy, Eq, Show, std.Json)
+pub enum TlsBackendKind { NativePureBlood, OpenSslOptional }
+/// Minimum acceptable negotiated TLS protocol version.
+@derive(Copy, Eq, Show, std.Json)
+pub enum TlsMinVersion { Tls12, Tls13 }
+/// Certificate pinning matching mode over SHA-256 digests.
+@derive(Copy, Eq, Show, std.Json)
+pub enum PinMode { Disabled, SpkiSha256, LeafSha256, SpkiOrLeafSha256 }
+/// Revocation status reported for a peer certificate during handshake inspection.
+@derive(Eq, Show)
+pub enum RevocationStatus { Good, Revoked { reason: str }, Unknown }
+
+/// Structured, fail-closed TLS verification and backend-selection errors.
+@derive(Eq, Show)
+pub enum TlsSecurityError {
+    BackendUnavailable { requested: TlsBackendKind, reason: str },
+    HttpsRequired { host: str },
+    InvalidPin { reason: str },
+    PinRequired { host: str },
+    PinMismatch { host: str, mode: PinMode },
+    WeakTlsVersion { host: str, min: TlsMinVersion },
+    EmptyPeerCertificate { host: str },
+    InvalidValidity { host: str },
+    CertNotYetValid { host: str, not_before_unix: i64, now_unix: i64 },
+    CertExpired { host: str, not_after_unix: i64, now_unix: i64 },
+    SanMismatch { host: str },
+    CertRevoked { host: str, reason: str },
+    RevocationUnknown { host: str },
+    SessionPeerMismatch { host: str, session_id: u64 },
+}
+
+/// Certificate pinning policy enforced before transmitting HTTP request bytes.
+@derive(Eq)
+pub struct CertPinPolicy { pub mode: PinMode = .SpkiSha256, pub pins: Vec<[u8; 32]>, pub require_pin: bool = true }
+/// Constructs a strict SPKI SHA-256 pinning policy requiring at least one pin.
+pub fn CertPinPolicy.spki_required(pins: Vec<[u8; 32]>) -> CertPinPolicy { CertPinPolicy { mode: .SpkiSha256, pins: pins.clone(), require_pin: true } }
+/// Constructs an explicit unpinned policy (rejected for `.MatildaAu` sovereign endpoints).
+pub fn CertPinPolicy.disabled() -> CertPinPolicy { CertPinPolicy { mode: .Disabled, pins: Vec.new<[u8; 32]>(), require_pin: false } }
+
+/// Local CRL / OCSP revocation policy checked strictly before sending request bytes.
+@derive(Eq)
+pub struct RevocationPolicy {
+    pub revoked_cert_hashes: Vec<[u8; 32]>, pub revoked_spki_hashes: Vec<[u8; 32]>,
+    pub revoked_serials: Vec<str>, pub fail_closed_unknown: bool = true,
+}
+/// Strict default revocation policy that fails closed when revocation status is unknown.
+pub fn RevocationPolicy.strict() -> RevocationPolicy {
+    RevocationPolicy { revoked_cert_hashes: Vec.new<[u8; 32]>(), revoked_spki_hashes: Vec.new<[u8; 32]>(), revoked_serials: Vec.new<str>(), fail_closed_unknown: true }
+}
+
+/// Backend selection, minimum TLS version, pinning, and revocation configuration.
+@derive(Eq)
+pub struct TlsBackendConfig {
+    pub backend: TlsBackendKind = .NativePureBlood,
+    /// Set to `true` only when the optional Linux OpenSSL 3 `tls.openssl` layer is linked.
+    pub openssl_available: bool = false,
+    /// When `false` (default), requesting unavailable `.OpenSslOptional` fails closed.
+    pub fallback_to_native: bool = false,
+    pub require_https: bool = true,
+    pub allow_loopback_http: bool = false,
+    pub min_tls_version: TlsMinVersion = .Tls13,
+    pub pin_policy: CertPinPolicy,
+    pub revocation: RevocationPolicy,
+}
+
+/// Strict sovereign defaults for Matilda Code (AU): HTTPS-only, TLS 1.3+, mandatory SPKI pin.
+pub fn TlsBackendConfig.for_matilda_au(pins: Vec<[u8; 32]>, prefer_openssl: bool, openssl_available: bool) -> TlsBackendConfig {
+    TlsBackendConfig {
+        backend: if prefer_openssl { .OpenSslOptional } else { .NativePureBlood },
+        openssl_available, fallback_to_native: false, require_https: true, allow_loopback_http: false,
+        min_tls_version: .Tls13, pin_policy: CertPinPolicy.spki_required(pins), revocation: RevocationPolicy.strict(),
+    }
+}
+
+/// Strict pinned HTTPS defaults for outbound LLM providers.
+pub fn TlsBackendConfig.for_llm_https(pins: Vec<[u8; 32]>) -> TlsBackendConfig {
+    TlsBackendConfig {
+        backend: .NativePureBlood, openssl_available: false, fallback_to_native: false,
+        require_https: true, allow_loopback_http: false, min_tls_version: .Tls13,
+        pin_policy: CertPinPolicy.spki_required(pins), revocation: RevocationPolicy.strict(),
+    }
+}
+
+/// Handshake evidence captured from the exact TLS session that will carry HTTP traffic.
+@derive(Eq, Show)
+pub struct PeerCertEvidence {
+    pub tls_version: TlsMinVersion = .Tls13,
+    /// `true` when the peer negotiated a legacy protocol older than TLS 1.2.
+    pub tls_legacy: bool = false,
+    pub leaf_der: Vec<u8>,
+    pub spki_der: Vec<u8>,
+    pub serial_hex: str = "",
+    pub san_dns: Vec<str>,
+    pub san_ips: Vec<str>,
+    pub not_before_unix: i64,
+    pub not_after_unix: i64,
+    pub revocation: RevocationStatus = .Good,
+}
+
+/// Single open TLS session whose handshake certificate evidence must be verified before send.
+@derive(Eq, Show)
+pub struct PinnedTlsSession { pub session_id: u64, pub host: str, pub port: u16, pub backend: TlsBackendKind, pub peer: PeerCertEvidence }
+/// Cryptographic binding tying a verified handshake to a single HTTP send on `session_id`.
+@derive(Copy, Eq)
+pub struct SessionBinding { pub session_id: u64, pub spki_sha256: [u8; 32], pub leaf_sha256: [u8; 32] }
+/// Proof record emitted once all TLS checks succeed for a specific `session_id`.
+@derive(Eq, Show)
+pub struct VerifiedPeer {
+    pub session_id: u64, pub host: str, pub backend: TlsBackendKind, pub tls_version: TlsMinVersion,
+    pub spki_sha256_hex: str, pub leaf_sha256_hex: str, pub verified_before_send: bool,
+}
+/// Combined outcome from [[execute_pinned_chat]] including verified peer metadata.
+@derive(Eq, Show)
+pub struct PinnedAdapterOutcome { pub outcome: AdapterOutcome, pub verified_peer: VerifiedPeer }
+
+/// Single-session pinned TLS transport. Implementations MUST open ONE TLS connection in
+/// `open_session`, transmit HTTP bytes ONLY over that same `session_id` in `send_on_session`
+/// after re-checking `binding` against the session's actual peer certificate via
+/// [[verify_session_binding]], and always tear down the connection in `close_session`.
+pub service PinnedTlsTransport {
+    fn open_session(host: str, port: u16, backend: TlsBackendKind, timeout: http.ClientTimeout) -> PinnedTlsSession fails { TlsSecurityError };
+    fn send_on_session(session_id: u64, binding: SessionBinding, req: http.ClientRequest) -> http.ClientResponse fails { AdapterError };
+    fn close_session(session_id: u64);
+}
+
+/// Fail-closed production layer used where Blood `0.0.26` `http.Client`/`tls.Tls` do not
+/// expose peer DER/SPKI/SAN or pre-handshaked session injection. Never falls back to an
+/// unpinned `http.Client` connection.
+pub layer PinnedTlsTransport.FailClosed: PinnedTlsTransport {
+    fn open_session(_host: str, _port: u16, backend: TlsBackendKind, _timeout: http.ClientTimeout) -> PinnedTlsSession fails { TlsSecurityError } {
+        fail .BackendUnavailable {
+            requested: backend,
+            reason: "Blood 0.0.26 http.Client/tls.Tls does not expose peer cert DER or session binding for strict pinning",
+        }
+    }
+    fn send_on_session(session_id: u64, _binding: SessionBinding, _req: http.ClientRequest) -> http.ClientResponse fails { AdapterError } {
+        fail .TlsRejected { message: std.text.show(TlsSecurityError.SessionPeerMismatch { host: "", session_id }) }
+    }
+    fn close_session(_session_id: u64) {}
+}
+
+/// Resolves the effective TLS backend, failing closed when `.OpenSslOptional` is unavailable
+/// and `fallback_to_native` is `false`.
+pub fn resolve_tls_backend(cfg: TlsBackendConfig) -> TlsBackendKind fails { TlsSecurityError } {
+    match cfg.backend {
+        .NativePureBlood => .NativePureBlood,
+        .OpenSslOptional => {
+            if cfg.openssl_available { return .OpenSslOptional }
+            if cfg.fallback_to_native { return .NativePureBlood }
+            fail .BackendUnavailable {
+                requested: .OpenSslOptional,
+                reason: "optional tls.openssl backend is not enabled on this target",
+            }
+        },
+    }
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() { let b: u8 = s.byte(i); out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }) }
+    out.to_str() catch { _ => s.clone() }
+}
+
+priv fn copy_digest_32(src: [u8]) -> [u8; 32] fails { TlsSecurityError } {
+    if src.len() != 32u64 { fail .InvalidPin { reason: "SHA-256 pin digest must be exactly 32 bytes" } }
+    let out: [u8; 32] = [0u8; 32]; for i in 0u64..32u64 { out[i] = src[i] }; out
+}
+priv fn slice_ascii(s: str, start: u64, end_excl: u64) -> str { std.text.from_utf8_slice(s[start..end_excl]) catch { _ => "" } }
+priv fn first_dot(s: str) -> Option<u64> { for i in 0u64..s.len() { if s.byte(i) == 46u8 { return .Some(i) } }; .None }
+priv fn has_wildcard(s: str) -> bool { for i in 0u64..s.len() { if s.byte(i) == 42u8 { return true } }; false }
+
+/// Parses a SHA-256 pin from `"sha256/<base64>"`, `"sha256:<hex>"`, or bare 64-char hex.
+pub fn parse_sha256_pin(spec: str) -> [u8; 32] fails { TlsSecurityError } {
+    let trimmed: str = spec.trim()
+    if trimmed.is_empty() { fail .InvalidPin { reason: "pin specification must not be empty" } }
+    if trimmed.starts_with("sha256/") {
+        let decoded: Vec<u8> = std.enc.base64_decode_vec(slice_ascii(trimmed, 7u64, trimmed.len()), std.enc.Base64.Standard) catch { _ => fail .InvalidPin { reason: "invalid base64 SHA-256 pin" } }
+        return copy_digest_32(decoded.view_of())?
+    }
+    let hex_part: str = if trimmed.starts_with("sha256:") || trimmed.starts_with("SHA256:") { slice_ascii(trimmed, 7u64, trimmed.len()) } else { trimmed }
+    if hex_part.len() != 64u64 { fail .InvalidPin { reason: "hex SHA-256 pin must be 64 characters" } }
+    let out: [u8; 32] = [0u8; 32]
+    let written: u64 = std.enc.hex_decode(hex_part, mut out[0..32]) catch { _ => fail .InvalidPin { reason: "invalid hex SHA-256 pin" } }
+    if written != 32u64 { fail .InvalidPin { reason: "hex SHA-256 pin decoded wrong length" } }
+    out
+}
+
+priv fn ct_matches_any(candidate: [u8; 32], list: Vec<[u8; 32]>) -> bool {
+    let matched: bool = false
+    for i in 0u64..list.len() { if std.crypto.ct_eq_fixed(candidate[0..32], list[i][0..32]) { matched = true } }
+    matched
+}
+
+priv fn normalise_host_name(raw: str) -> Option<str> {
+    let trimmed: str = raw.trim()
+    let end: u64 = trimmed.len()
+    if end > 0u64 && trimmed.byte(end - 1u64) == 46u8 { end = end - 1u64 }
+    if end == 0u64 { return .None }
+    let out = std.bytes.Bytes.with_capacity(end)
+    for i in 0u64..end {
+        let b: u8 = trimmed.byte(i)
+        if b <= 32u8 || b >= 127u8 || b == 42u8 { return .None }
+        out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    .Some(out.to_str() catch { _ => return .None })
+}
+
+priv fn is_ip_literal(host: str) -> bool {
+    if host.contains(":") { return true }
+    let has_digit: bool = false
+    for i in 0u64..host.len() {
+        let b: u8 = host.byte(i)
+        if b >= 48u8 && b <= 57u8 { has_digit = true } else if b != 46u8 { return false }
+    }
+    has_digit
+}
+
+priv fn san_dns_matches(pattern_raw: str, host: str) -> bool {
+    let p: str = ascii_lower_str(pattern_raw.trim())
+    if p.ends_with(".") && p.len() > 1u64 { p = slice_ascii(p, 0u64, p.len() - 1u64) }
+    if p.is_empty() { return false }
+    if !has_wildcard(p) { return p == host }
+    if !p.starts_with("*.") { return false }
+    let suffix: str = slice_ascii(p, 2u64, p.len())
+    if suffix.is_empty() || has_wildcard(suffix) || first_dot(suffix).is_none() { return false }
+    let .Some(dot_pos) = first_dot(host) else { return false }
+    dot_pos > 0u64 && slice_ascii(host, dot_pos + 1u64, host.len()) == suffix
+}
+
+priv fn verify_san_match(host: str, ev: PeerCertEvidence) fails { TlsSecurityError } {
+    let .Some(norm_host) = normalise_host_name(host) else { fail .SanMismatch { host: host.clone() } }
+    if is_ip_literal(norm_host) {
+        for i in 0u64..ev.san_ips.len() { if ascii_lower_str(ev.san_ips[i].trim()) == norm_host { return } }
+        fail .SanMismatch { host: norm_host }
+    }
+    for i in 0u64..ev.san_dns.len() { if san_dns_matches(ev.san_dns[i], norm_host) { return } }
+    fail .SanMismatch { host: norm_host }
+}
+
+priv fn tls_version_ok(min: TlsMinVersion, got: TlsMinVersion, legacy: bool) -> bool {
+    if legacy { return false }
+    match (min, got) { (.Tls13, .Tls12) => false, _ => true }
+}
+
+priv fn normalise_serial(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 58u8 || b == 32u8 { continue }
+        out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    out.to_str() catch { _ => "" }
+}
+
+priv fn verify_revocation(
+    host: str, policy: RevocationPolicy, ev: PeerCertEvidence,
+    leaf_hash: [u8; 32], spki_hash: [u8; 32],
+) fails { TlsSecurityError } {
+    match ev.revocation {
+        .Revoked { reason } => fail .CertRevoked { host: host.clone(), reason: reason.clone() },
+        .Unknown => if policy.fail_closed_unknown { fail .RevocationUnknown { host: host.clone() } },
+        .Good => (),
+    }
+    if ct_matches_any(leaf_hash, policy.revoked_cert_hashes) { fail .CertRevoked { host: host.clone(), reason: "certificate hash revoked" } }
+    if ct_matches_any(spki_hash, policy.revoked_spki_hashes) { fail .CertRevoked { host: host.clone(), reason: "SPKI hash revoked" } }
+    let norm_ser: str = normalise_serial(ev.serial_hex)
+    if !norm_ser.is_empty() {
+        for i in 0u64..policy.revoked_serials.len() {
+            if normalise_serial(policy.revoked_serials[i]) == norm_ser { fail .CertRevoked { host: host.clone(), reason: "serial revoked" } }
+        }
+    }
+}
+
+priv fn verify_pin(host: str, policy: CertPinPolicy, leaf_hash: [u8; 32], spki_hash: [u8; 32]) fails { TlsSecurityError } {
+    if policy.require_pin && policy.pins.is_empty() { fail .PinRequired { host: host.clone() } }
+    if policy.mode == .Disabled {
+        if policy.require_pin { fail .PinRequired { host: host.clone() } }
+        return
+    }
+    if policy.pins.is_empty() { fail .PinRequired { host: host.clone() } }
+    let matched: bool = match policy.mode {
+        .SpkiSha256 => ct_matches_any(spki_hash, policy.pins),
+        .LeafSha256 => ct_matches_any(leaf_hash, policy.pins),
+        .SpkiOrLeafSha256 => { let a = ct_matches_any(spki_hash, policy.pins); let b = ct_matches_any(leaf_hash, policy.pins); a || b },
+        .Disabled => false,
+    }
+    if !matched { fail .PinMismatch { host: host.clone(), mode: policy.mode } }
+}
+
+priv fn verify_peer_inner(
+    cfg: TlsBackendConfig, backend: TlsBackendKind, session_id: u64,
+    host: str, ev: PeerCertEvidence, now_unix: i64,
+) -> (VerifiedPeer, SessionBinding) fails { TlsSecurityError } {
+    if !tls_version_ok(cfg.min_tls_version, ev.tls_version, ev.tls_legacy) { fail .WeakTlsVersion { host: host.clone(), min: cfg.min_tls_version } }
+    if ev.leaf_der.is_empty() || ev.spki_der.is_empty() { fail .EmptyPeerCertificate { host: host.clone() } }
+    if ev.not_after_unix < ev.not_before_unix { fail .InvalidValidity { host: host.clone() } }
+    if now_unix < ev.not_before_unix { fail .CertNotYetValid { host: host.clone(), not_before_unix: ev.not_before_unix, now_unix } }
+    if now_unix > ev.not_after_unix { fail .CertExpired { host: host.clone(), not_after_unix: ev.not_after_unix, now_unix } }
+    verify_san_match(host, ev)?
+    let leaf_hash: [u8; 32] = std.crypto.sha256(ev.leaf_der.view_of())
+    let spki_hash: [u8; 32] = std.crypto.sha256(ev.spki_der.view_of())
+    verify_revocation(host, cfg.revocation, ev, leaf_hash, spki_hash)?
+    verify_pin(host, cfg.pin_policy, leaf_hash, spki_hash)?
+    let verified = VerifiedPeer {
+        session_id, host: host.clone(), backend, tls_version: ev.tls_version,
+        spki_sha256_hex: std.enc.hex_32(spki_hash), leaf_sha256_hex: std.enc.hex_32(leaf_hash),
+        verified_before_send: true,
+    }
+    (verified, SessionBinding { session_id, spki_sha256: spki_hash, leaf_sha256: leaf_hash })
+}
+
+/// Verifies TLS version, non-empty cert/SPKI, validity window, SAN match, revocation status,
+/// and constant-time certificate pin against `ev`.
+pub fn verify_peer_evidence(
+    cfg: TlsBackendConfig, backend: TlsBackendKind, host: str,
+    ev: PeerCertEvidence, now_unix: i64,
+) -> VerifiedPeer fails { TlsSecurityError } {
+    let (verified, _) = verify_peer_inner(cfg, backend, 0u64, host, ev, now_unix)?
+    verified
+}
+
+/// Constant-time check that the peer certificate bound to `session_id` at send time matches
+/// the exact handshake evidence verified in `binding`. Prevents probe/send split attacks.
+pub fn verify_session_binding(
+    host: str, session_id: u64, binding: SessionBinding, actual_peer: PeerCertEvidence,
+) fails { TlsSecurityError } {
+    if binding.session_id != session_id { fail .SessionPeerMismatch { host: host.clone(), session_id } }
+    if actual_peer.leaf_der.is_empty() || actual_peer.spki_der.is_empty() { fail .EmptyPeerCertificate { host: host.clone() } }
+    let leaf_hash: [u8; 32] = std.crypto.sha256(actual_peer.leaf_der.view_of())
+    let spki_hash: [u8; 32] = std.crypto.sha256(actual_peer.spki_der.view_of())
+    let spki_ok: bool = std.crypto.ct_eq_fixed(binding.spki_sha256[0..32], spki_hash[0..32])
+    let leaf_ok: bool = std.crypto.ct_eq_fixed(binding.leaf_sha256[0..32], leaf_hash[0..32])
+    if !(spki_ok && leaf_ok) { fail .SessionPeerMismatch { host: host.clone(), session_id } }
+}
+
+priv fn validate_endpoint_policy(
+    kind: Option<bloodpool.model.ProviderKind>, tls_cfg: TlsBackendConfig,
+    ep: bloodpool.security.ValidatedEndpoint,
+) -> TlsBackendKind fails { AdapterError } {
+    let backend: TlsBackendKind = resolve_tls_backend(tls_cfg) catch { e => fail .TlsRejected { message: std.text.show(e) } }
+    let is_matilda: bool = kind == .Some(.MatildaAu)
+    let allow_plain: bool = tls_cfg.allow_loopback_http && ep.is_loopback && !is_matilda
+    if (is_matilda || tls_cfg.require_https) && !ep.is_https && !allow_plain {
+        fail .TlsRejected { message: std.text.show(TlsSecurityError.HttpsRequired { host: ep.host.clone() }) }
+    }
+    if is_matilda && (tls_cfg.pin_policy.mode == .Disabled || tls_cfg.pin_policy.pins.is_empty()) {
+        fail .TlsRejected { message: std.text.show(TlsSecurityError.PinRequired { host: ep.host.clone() }) }
+    }
+    backend
+}
+
+priv fn verify_opened_session(
+    tls_cfg: TlsBackendConfig, backend: TlsBackendKind,
+    ep: bloodpool.security.ValidatedEndpoint, session: PinnedTlsSession, now_unix: i64,
+) -> (VerifiedPeer, SessionBinding) fails { AdapterError } {
+    let host_ok: bool = match (normalise_host_name(ep.host), normalise_host_name(session.host)) {
+        (.Some(a), .Some(b)) => a == b,
+        _ => false,
+    }
+    if !host_ok || session.port != ep.port || session.backend != backend {
+        fail .TlsRejected { message: std.text.show(TlsSecurityError.SessionPeerMismatch { host: ep.host.clone(), session_id: session.session_id }) }
+    }
+    verify_peer_inner(tls_cfg, backend, session.session_id, ep.host, session.peer, now_unix) catch { e => fail .TlsRejected { message: std.text.show(e) } }
+}
+
+priv fn check_request_matches_endpoint(req_url: str, ep: bloodpool.security.ValidatedEndpoint) fails { AdapterError } {
+    let parsed = http.parse_url(req_url) catch { _ => fail .EgressDenied { message: "invalid request URL" } }
+    let scheme_ok: bool = (parsed.scheme == .Https) == ep.is_https
+    let host_ok: bool = match (normalise_host_name(parsed.host), normalise_host_name(ep.host)) {
+        (.Some(a), .Some(b)) => a == b,
+        _ => false,
+    }
+    if !scheme_ok || !host_ok || parsed.port != ep.port {
+        fail .EgressDenied { message: "request URL does not match verified endpoint" }
+    }
+}
+
+/// Executes a pre-built `http.ClientRequest` over ONE TLS session: opens session, verifies
+/// pin/SAN/expiry/TLS version/revocation on that session's peer evidence, and sends ONLY
+/// over that exact `session_id` with constant-time [[SessionBinding]] enforcement.
+pub fn execute_pinned_http(
+    http_req: http.ClientRequest, tls_cfg: TlsBackendConfig,
+    endpoint: bloodpool.security.ValidatedEndpoint, now_unix: i64,
+) -> (http.ClientResponse, VerifiedPeer) needs { PinnedTlsTransport } fails { AdapterError } {
+    let backend: TlsBackendKind = validate_endpoint_policy(.None, tls_cfg, endpoint)?
+    check_request_matches_endpoint(http_req.url, endpoint)?
+    let session: PinnedTlsSession = PinnedTlsTransport.open_session(endpoint.host, endpoint.port, backend, http_req.timeout) catch { e => fail .TlsRejected { message: std.text.show(e) } }
+    defer PinnedTlsTransport.close_session(session.session_id)
+    let (verified, binding) = verify_opened_session(tls_cfg, backend, endpoint, session, now_unix)?
+    let resp: http.ClientResponse = PinnedTlsTransport.send_on_session(session.session_id, binding, http_req)?
+    if http.is_redirect(resp.status) { fail .RedirectForbidden { status: resp.status, url: http_req.url.clone() } }
+    (resp, verified)
+}
+
+/// Executes an outbound LLM or Matilda AU request over ONE pinned TLS session.
+/// Peer certificate evidence is verified STRICTLY BEFORE `cred` is materialised into
+/// headers and BEFORE any HTTP bytes are transmitted over that exact same `session_id`.
+pub fn execute_pinned_chat(
+    cfg: HttpAdapterConfig, req: bloodpool.model.ChatRequest, cred: Option<bloodpool.model.SecretCredential>,
+    policy: bloodpool.security.EgressPolicy, tls_cfg: TlsBackendConfig,
+    now_unix: i64, mut dedup: ResponseIdDedup,
+) -> PinnedAdapterOutcome needs { PinnedTlsTransport } fails { AdapterError } {
+    HttpAdapterConfig.validate(cfg)?
+    let target_url: str = resolve_target_url(cfg, req.model, req.stream)
+    let ep: bloodpool.security.ValidatedEndpoint = bloodpool.security.validate_egress(
+        policy, target_url, cred.is_some(), cfg.residency, cfg.zero_retention, cfg.no_training,
+    ) catch { e => fail .EgressDenied { message: std.text.show(e) } }
+    let backend: TlsBackendKind = validate_endpoint_policy(.Some(cfg.kind), tls_cfg, ep)?
+    let session: PinnedTlsSession = PinnedTlsTransport.open_session(ep.host, ep.port, backend, HttpAdapterConfig.timeout(cfg)) catch { e => fail .TlsRejected { message: std.text.show(e) } }
+    defer PinnedTlsTransport.close_session(session.session_id)
+    let (verified, binding) = verify_opened_session(tls_cfg, backend, ep, session, now_unix)?
+    let http_req: http.ClientRequest = build_http_request(cfg, req, cred)?
+    let resp: http.ClientResponse = PinnedTlsTransport.send_on_session(session.session_id, binding, http_req)?
+    let outcome: AdapterOutcome = decode_http_response(cfg, req.request_id, target_url, req.stream, resp, mut dedup)?
+    PinnedAdapterOutcome { outcome, verified_peer: verified }
+}
