@@ -1,0 +1,438 @@
+/// Optional pure-Blood OTLP/HTTP JSON GenAI span and metric exporter mirroring `otel.http`
+/// semantics (no external `otel` package exists in the local Blood 0.0.26 store).
+/// Enforces exact loopback checks (`127.0.0.1`, `localhost`, `[::1]`), strips `?`/`#` in
+/// [[resolve_signal_url]], disables redirects, redacts headers in `Show`, and degrades
+/// silently to a no-op on any failure so request paths remain unaffected.
+namespace bloodpool.telemetry
+
+pub const OTLP_TRACES_PATH: str = "/v1/traces"; pub const OTLP_METRICS_PATH: str = "/v1/metrics"
+pub const OTLP_ENDPOINT_ENV: str = "OTEL_EXPORTER_OTLP_ENDPOINT"; pub const OTLP_TRACES_ENDPOINT_ENV: str = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"
+pub const OTLP_METRICS_ENDPOINT_ENV: str = "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"; pub const OTLP_SERVICE_NAME_ENV: str = "OTEL_SERVICE_NAME"
+pub const OTLP_TIMEOUT_ENV: str = "OTEL_EXPORTER_OTLP_TIMEOUT"; pub const DEFAULT_OTLP_SERVICE_NAME: str = "bloodpool"
+pub const DEFAULT_OTLP_SCOPE_NAME: str = "bloodpool.telemetry.otlp"; pub const DEFAULT_OTLP_SCOPE_VERSION: str = "0.1.0"
+pub const DEFAULT_OTLP_TIMEOUT_MS: u64 = 5_000u64; pub const DEFAULT_OTLP_MAX_RESPONSE_BYTES: u64 = 65_536u64
+pub const OTLP_SPAN_KIND_CLIENT: u64 = 3u64; pub const OTLP_STATUS_UNSET: u64 = 0u64
+pub const OTLP_STATUS_OK: u64 = 1u64; pub const OTLP_STATUS_ERROR: u64 = 2u64
+pub const OTLP_AGG_TEMPORALITY_DELTA: u64 = 1u64
+
+/// OTLP/HTTP signal target.
+@derive(Copy, Eq, Show)
+pub enum OtlpSignal { Traces, Metrics }
+/// Default OTLP/HTTP path suffix for a given [[OtlpSignal]].
+pub fn OtlpSignal.signal_path(sig: OtlpSignal) -> str { match sig { .Traces => OTLP_TRACES_PATH, .Metrics => OTLP_METRICS_PATH } }
+
+/// Errors raised during OTLP endpoint parsing or policy validation.
+@derive(Eq)
+pub enum OtlpEndpointError { Empty, Malformed { reason: str }, UnsupportedScheme, UserInfoForbidden, InsecureRemote, LoopbackRequired }
+
+impl std.Show for OtlpEndpointError {
+    fn show(e: OtlpEndpointError, mut s: str) {
+        match e {
+            .Empty => s.push("Empty"), .Malformed { reason } => s.push("Malformed { reason: ${reason} }"),
+            .UnsupportedScheme => s.push("UnsupportedScheme { scheme: ${bloodpool.model.REDACTED_VALUE} }"),
+            .UserInfoForbidden => s.push("UserInfoForbidden"), .InsecureRemote => s.push("InsecureRemote"), .LoopbackRequired => s.push("LoopbackRequired"),
+        }
+    }
+}
+
+/// Validated OTLP collector endpoint metadata.
+@derive(Eq, Show)
+pub struct OtlpParsedEndpoint { pub scheme: str, pub host: str, pub port: u16, pub is_https: bool, pub is_loopback: bool }
+
+/// Configuration for the optional OTLP/HTTP JSON exporter.
+/// Deliberately implements custom `std.Show` so every `extra_headers` value is redacted.
+pub struct OtlpConfig {
+    pub enabled: bool = false, pub endpoint: str = "", pub traces_endpoint: str = "", pub metrics_endpoint: str = "",
+    pub service_name: str = DEFAULT_OTLP_SERVICE_NAME, pub service_version: str = DEFAULT_OTLP_SCOPE_VERSION,
+    pub timeout_ms: u64 = DEFAULT_OTLP_TIMEOUT_MS, pub max_response_bytes: u64 = DEFAULT_OTLP_MAX_RESPONSE_BYTES,
+    pub loopback_only: bool = false, pub allow_insecure_remote: bool = false, pub extra_headers: Map<str, str>,
+}
+impl std.Show for OtlpConfig {
+    fn show(c: OtlpConfig, mut s: str) {
+        s.push("OtlpConfig { enabled: ${c.enabled}, endpoint: "); std.Show.show(c.endpoint, mut s)
+        s.push(", traces_endpoint: "); std.Show.show(c.traces_endpoint, mut s); s.push(", metrics_endpoint: "); std.Show.show(c.metrics_endpoint, mut s)
+        s.push(", service_name: "); std.Show.show(c.service_name, mut s); s.push(", timeout_ms: ${c.timeout_ms}, loopback_only: ${c.loopback_only}, extra_headers: {")
+        let ks = c.extra_headers.keys_view()
+        for i in 0u64..ks.len() { if i > 0u64 { s.push(", ") }; std.Show.show(ks[i], mut s); s.push(": ${bloodpool.model.REDACTED_VALUE}") }
+        s.push("} }")
+    }
+}
+/// Returns a disabled [[OtlpConfig]] that performs zero network I/O.
+pub fn OtlpConfig.disabled() -> OtlpConfig { OtlpConfig { enabled: false, extra_headers: Map.new<str, str>() } }
+/// Returns an enabled [[OtlpConfig]] targeting a collector endpoint with strict defaults.
+pub fn OtlpConfig.enabled_for(endpoint: str) -> OtlpConfig { OtlpConfig { enabled: true, endpoint: endpoint.clone(), extra_headers: Map.new<str, str>() } }
+
+/// OTLP JSON `AnyValue` representation.
+@derive(Eq, Show)
+pub enum OtlpAttrValue { StrVal { v: str }, IntVal { v: u64 }, DoubleVal { v: f64 }, BoolVal { v: bool }, StrArrayVal { v: Vec<str> } }
+/// OTLP JSON key-value attribute entry.
+@derive(Eq, Show)
+pub struct OtlpAttr { pub key: str, pub value: OtlpAttrValue }
+/// OTLP span completion status.
+@derive(Eq, Show)
+pub enum OtlpSpanStatus { Unset, Ok, Error { message: str } }
+
+/// GenAI client span fields aligned with OpenTelemetry GenAI semantic conventions.
+@derive(Eq, Show)
+pub struct OtlpGenAiSpan {
+    pub trace_id: str, pub span_id: str, pub parent_span_id: str = "", pub name: str = "",
+    pub operation_name: str = "chat", pub provider_name: str = "", pub request_model: str = "",
+    pub response_model: str = "", pub response_id: str = "", pub finish_reasons: Vec<str>,
+    pub input_tokens: u64 = 0u64, pub output_tokens: u64 = 0u64, pub cached_tokens: u64 = 0u64,
+    pub reasoning_tokens: u64 = 0u64, pub ttft_ms: u64 = 0u64, pub error_type: str = "",
+    pub start_time_unix_nano: u64 = 0u64, pub end_time_unix_nano: u64 = 0u64, pub status: OtlpSpanStatus = .Ok,
+}
+
+/// OTLP metric aggregation shape, data point, series, and GenAI input summary.
+@derive(Copy, Eq, Show)
+pub enum OtlpMetricKind { SumInt { is_monotonic: bool, temporality: u64 }, GaugeInt, GaugeDouble }
+@derive(Eq, Show)
+pub struct OtlpMetricPoint { pub attrs: Vec<OtlpAttr>, pub start_time_unix_nano: u64 = 0u64, pub time_unix_nano: u64 = 0u64, pub int_value: u64 = 0u64, pub double_value: f64 = 0.0 }
+@derive(Eq, Show)
+pub struct OtlpMetric { pub name: str, pub unit: str = "", pub kind: OtlpMetricKind, pub points: Vec<OtlpMetricPoint> }
+@derive(Eq, Show)
+pub struct OtlpGenAiMetricsInput {
+    pub operation_name: str = "chat", pub provider_name: str = "", pub request_model: str = "",
+    pub input_tokens: u64 = 0u64, pub output_tokens: u64 = 0u64, pub cached_tokens: u64 = 0u64,
+    pub duration_ms: u64 = 0u64, pub ttft_ms: u64 = 0u64, pub start_time_unix_nano: u64 = 0u64, pub time_unix_nano: u64 = 0u64,
+}
+
+/// Non-fatal outcome of exporting an OTLP/HTTP batch.
+@derive(Copy, Eq, Show)
+pub enum OtlpExportOutcome {
+    Exported { status_code: u16, bytes_sent: u64 }, NoOpDisabled, NoOpInvalidConfig, NoOpInvalidEndpoint, NoOpInsecureEndpoint,
+    NoOpRedirectBlocked { status_code: u16 }, NoOpTimedOut, NoOpTransportFailed, NoOpRejected { status_code: u16 },
+}
+/// Returns `true` when accepted with HTTP 2xx, or `false` on silent no-op.
+pub fn OtlpExportOutcome.is_exported(o: OtlpExportOutcome) -> bool { match o { .Exported { .. } => true, _ => false } }
+/// Returns `true` when export degraded silently to a no-op.
+pub fn OtlpExportOutcome.is_silent_noop(o: OtlpExportOutcome) -> bool { !OtlpExportOutcome.is_exported(o) }
+
+/// Cumulative deterministic counters tracked by [[OtlpExporter]].
+@derive(Copy, Eq, Show, std.Json)
+pub struct OtlpStats {
+    pub exported_batches: u64 = 0u64, pub exported_spans: u64 = 0u64, pub exported_metrics: u64 = 0u64,
+    pub noop_disabled: u64 = 0u64, pub noop_invalid: u64 = 0u64, pub noop_insecure: u64 = 0u64,
+    pub noop_redirect: u64 = 0u64, pub noop_timed_out: u64 = 0u64, pub noop_transport: u64 = 0u64,
+    pub noop_rejected: u64 = 0u64, pub bytes_sent: u64 = 0u64, pub last_status_code: u16 = 0u16,
+}
+
+/// Stateful optional OTLP/HTTP JSON exporter returning `(OtlpExporter, OtlpExportOutcome)`.
+pub struct OtlpExporter { pub config: OtlpConfig, pub stats: OtlpStats }
+/// Constructs a new [[OtlpExporter]] with zeroed statistics.
+pub fn OtlpExporter.new(c: OtlpConfig) -> OtlpExporter {
+    OtlpExporter { config: OtlpConfig { enabled: c.enabled, endpoint: c.endpoint.clone(), traces_endpoint: c.traces_endpoint.clone(), metrics_endpoint: c.metrics_endpoint.clone(), service_name: c.service_name.clone(), service_version: c.service_version.clone(), timeout_ms: c.timeout_ms, max_response_bytes: c.max_response_bytes, loopback_only: c.loopback_only, allow_insecure_remote: c.allow_insecure_remote, extra_headers: c.extra_headers.clone() }, stats: OtlpStats {} }
+}
+/// Returns a snapshot copy of cumulative exporter statistics.
+pub fn OtlpExporter.stats(e: OtlpExporter) -> OtlpStats { e.stats }
+
+/// Maps a [[bloodpool.model.FinishReason]] to its canonical GenAI wire string.
+pub fn finish_reason_wire(r: bloodpool.model.FinishReason) -> str {
+    match r { .Stop => "stop", .Length => "length", .ToolCalls => "tool_calls", .ContentFilter => "content_filter", .Cancelled => "cancelled", .Error => "error" }
+}
+/// Builds an [[OtlpGenAiSpan]] from a normalised [[bloodpool.model.ChatResponse]].
+pub fn OtlpGenAiSpan.from_response(trace_id: str, span_id: str, start_ns: u64, end_ns: u64, resp: bloodpool.model.ChatResponse) -> OtlpGenAiSpan {
+    let is_err: bool = resp.finish_reason == .Error
+    OtlpGenAiSpan {
+        trace_id: trace_id.clone(), span_id: span_id.clone(), name: "chat ${resp.model}", operation_name: "chat",
+        provider_name: resp.provider.clone(), request_model: resp.model.clone(), response_model: resp.model.clone(),
+        response_id: resp.provider_response_id.clone(), finish_reasons: [finish_reason_wire(resp.finish_reason)],
+        input_tokens: resp.usage.input_tokens, output_tokens: resp.usage.output_tokens, cached_tokens: resp.usage.cached_tokens, reasoning_tokens: resp.usage.reasoning_tokens,
+        ttft_ms: resp.ttft_ms, error_type: if is_err { "provider_error" } else { "" }, start_time_unix_nano: start_ns, end_time_unix_nano: end_ns,
+        status: if is_err { .Error { message: "completion finished with error" } } else { .Ok },
+    }
+}
+
+priv fn otlp_slice(s: str, start: u64, end_excl: u64) -> str {
+    if end_excl <= start { return "" }
+    let out = std.bytes.Bytes.with_capacity(end_excl - start)
+    for i in start..end_excl { out.push_byte(s.byte(i)) }
+    out.to_str() catch { _ => "" }
+}
+priv fn otlp_lower_slice(s: str, start: u64, end_excl: u64) -> str {
+    if end_excl <= start { return "" }
+    let out = std.bytes.Bytes.with_capacity(end_excl - start)
+    for i in start..end_excl { let b: u8 = s.byte(i); out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }) }
+    out.to_str() catch { _ => "" }
+}
+priv fn otlp_has_bad_char(s: str) -> bool { for i in 0u64..s.len() { let b: u8 = s.byte(i); if b <= 32u8 || b >= 127u8 || b == 92u8 { return true } }; false }
+priv fn otlp_header_bad_char(s: str, is_name: bool) -> bool {
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if is_name && (b <= 32u8 || b >= 127u8) { return true }
+        if !is_name && (b == 10u8 || b == 13u8 || (b < 32u8 && b != 9u8) || b == 127u8) { return true }
+    }
+    false
+}
+priv fn otlp_find_sep(s: str, needle: str) -> Option<u64> {
+    if s.len() < needle.len() { return .None }
+    for i in 0u64..(s.len() - needle.len() + 1u64) {
+        let ok: bool = true; for j in 0u64..needle.len() { if s.byte(i + j) != needle.byte(j) { ok = false; break } }
+        if ok { return .Some(i) }
+    }
+    .None
+}
+priv fn otlp_parse_port(s: str) -> Option<u16> {
+    if s.is_empty() || s.len() > 5u64 { return .None }
+    let val: u64 = 0u64
+    for i in 0u64..s.len() { let b: u8 = s.byte(i); if b < 48u8 || b > 57u8 { return .None }; val = val * 10u64 + (b - 48u8).to_u64() }
+    if val == 0u64 || val > 65535u64 { .None } else { .Some(val.to_u16()) }
+}
+
+/// Strictly checks whether `raw_host` is exactly `127.0.0.1`, `localhost`, or `[::1]`
+/// (ASCII case-insensitive), rejecting trailing dots, subdomains, and obfuscated forms.
+pub fn is_exact_loopback_host(raw_host: str) -> bool {
+    if raw_host.is_empty() || otlp_has_bad_char(raw_host) { return false }
+    let norm: str = otlp_lower_slice(raw_host, 0u64, raw_host.len())
+    norm == "127.0.0.1" || norm == "localhost" || norm == "[::1]"
+}
+
+priv fn parse_otlp_authority(authority: str, default_port: u16) -> (str, u16) fails { OtlpEndpointError } {
+    if authority.is_empty() { fail .Malformed { reason: "empty host" } }
+    if authority.contains("@") { fail .UserInfoForbidden }
+    if authority.contains("%") { fail .Malformed { reason: "percent-encoding forbidden in host" } }
+    if authority.byte(0u64) == 91u8 {
+        let .Some(close_pos) = otlp_find_sep(authority, "]") else { fail .Malformed { reason: "unclosed IPv6 literal" } }
+        let lit: str = otlp_lower_slice(authority, 0u64, close_pos + 1u64)
+        let rest: str = otlp_slice(authority, close_pos + 1u64, authority.len())
+        if rest.is_empty() { return (lit, default_port) }
+        if rest.byte(0u64) != 58u8 { fail .Malformed { reason: "unexpected suffix after IPv6 literal" } }
+        let .Some(port) = otlp_parse_port(otlp_slice(rest, 1u64, rest.len())) else { fail .Malformed { reason: "invalid port" } }
+        return (lit, port)
+    }
+    if otlp_find_sep(authority, ":") is .Some(colon) {
+        let host: str = otlp_lower_slice(authority, 0u64, colon); let rest: str = otlp_slice(authority, colon + 1u64, authority.len())
+        if host.is_empty() || host.contains("..") || rest.contains(":") { fail .Malformed { reason: "invalid host or port" } }
+        let .Some(port) = otlp_parse_port(rest) else { fail .Malformed { reason: "invalid port" } }
+        return (host, port)
+    }
+    let host: str = otlp_lower_slice(authority, 0u64, authority.len())
+    if host.is_empty() || host.contains("..") { fail .Malformed { reason: "invalid hostname" } }
+    (host, default_port)
+}
+
+/// Parses and validates an OTLP collector URL; plain `http://` is allowed only on exact loopback.
+pub fn parse_and_validate_endpoint(raw_url: str, loopback_only: bool, allow_insecure_remote: bool) -> OtlpParsedEndpoint fails { OtlpEndpointError } {
+    let trimmed: str = raw_url.trim()
+    if trimmed.is_empty() { fail .Empty }
+    if otlp_has_bad_char(trimmed) { fail .Malformed { reason: "unsafe or non-ASCII URL character" } }
+    let .Some(sep) = otlp_find_sep(trimmed, "://") else { fail .Malformed { reason: "missing scheme separator" } }
+    let scheme: str = otlp_lower_slice(trimmed, 0u64, sep)
+    if scheme != "http" && scheme != "https" { fail .UnsupportedScheme }
+    let is_https: bool = scheme == "https"; let after: u64 = sep + 3u64; let end_auth: u64 = trimmed.len()
+    for i in after..trimmed.len() { let b: u8 = trimmed.byte(i); if b == 47u8 || b == 63u8 || b == 35u8 { end_auth = i; break } }
+    let (host, port) = parse_otlp_authority(otlp_slice(trimmed, after, end_auth), if is_https { 443u16 } else { 80u16 })?
+    let is_loop: bool = is_exact_loopback_host(host)
+    if loopback_only && !is_loop { fail .LoopbackRequired }
+    if !is_https && !is_loop && !allow_insecure_remote { fail .InsecureRemote }
+    OtlpParsedEndpoint { scheme, host, port, is_https, is_loopback: is_loop }
+}
+
+/// Strips any `?`/`#` query or fragment and trailing slashes before appending `signal_path`.
+pub fn resolve_signal_url(endpoint: str, signal_path: str) -> str {
+    let trimmed: str = endpoint.trim(); if trimmed.is_empty() { return "" }
+    let scan_from: u64 = match otlp_find_sep(trimmed, "://") { .Some(pos) => pos + 3u64, .None => 0u64 }
+    let cut: u64 = trimmed.len()
+    for i in scan_from..trimmed.len() { let b: u8 = trimmed.byte(i); if b == 63u8 || b == 35u8 { cut = i; break } }
+    while cut > scan_from && trimmed.byte(cut - 1u64) == 47u8 { cut = cut - 1u64 }
+    let base: str = otlp_slice(trimmed, 0u64, cut); let path_t: str = signal_path.trim()
+    if path_t.is_empty() { return base }
+    let norm_path: str = if path_t.byte(0u64) == 47u8 { path_t.clone() } else { "/${path_t}" }
+    if base.ends_with(norm_path) { base } else { "${base}${norm_path}" }
+}
+
+/// Resolves the target URL for `signal`, preferring per-signal overrides when configured.
+pub fn resolve_otlp_endpoint(cfg: OtlpConfig, signal: OtlpSignal) -> str {
+    let specific: str = match signal { .Traces => cfg.traces_endpoint, .Metrics => cfg.metrics_endpoint }
+    resolve_signal_url(if !specific.trim().is_empty() { specific } else { cfg.endpoint }, OtlpSignal.signal_path(signal))
+}
+
+priv fn parse_timeout_env(raw: Option<str>) -> u64 {
+    let .Some(s) = raw else { return DEFAULT_OTLP_TIMEOUT_MS }
+    let t: str = s.trim(); if t.is_empty() { return DEFAULT_OTLP_TIMEOUT_MS }
+    let val: u64 = 0u64
+    for i in 0u64..t.len() { let b: u8 = t.byte(i); if b < 48u8 || b > 57u8 { return DEFAULT_OTLP_TIMEOUT_MS }; val = val * 10u64 + (b - 48u8).to_u64() }
+    if val == 0u64 { DEFAULT_OTLP_TIMEOUT_MS } else { val }
+}
+
+/// Resolves [[OtlpConfig]] from optional OTel environment values without performing I/O.
+pub fn resolve_otlp_config(enabled: bool, env_base: Option<str>, env_traces: Option<str>, env_metrics: Option<str>, env_service: Option<str>, env_timeout: Option<str>) -> OtlpConfig {
+    let base: str = match env_base { .Some(s) => s.trim().clone(), .None => "" }
+    let tr: str = match env_traces { .Some(s) => s.trim().clone(), .None => "" }
+    let mt: str = match env_metrics { .Some(s) => s.trim().clone(), .None => "" }
+    if !enabled || (base.is_empty() && tr.is_empty() && mt.is_empty()) { return OtlpConfig.disabled() }
+    let svc: str = match env_service { .Some(s) => { let t = s.trim(); if t.is_empty() { DEFAULT_OTLP_SERVICE_NAME } else { t.clone() } }, .None => DEFAULT_OTLP_SERVICE_NAME }
+    OtlpConfig { enabled: true, endpoint: base, traces_endpoint: tr, metrics_endpoint: mt, service_name: svc, timeout_ms: parse_timeout_env(env_timeout), extra_headers: Map.new<str, str>() }
+}
+
+/// Reads standard `OTEL_EXPORTER_OTLP_*` variables from `std.sys.Env`.
+pub fn resolve_otlp_from_env(enabled: bool) -> OtlpConfig needs { std.sys.Env } {
+    resolve_otlp_config(enabled, std.sys.Env.var(OTLP_ENDPOINT_ENV), std.sys.Env.var(OTLP_TRACES_ENDPOINT_ENV), std.sys.Env.var(OTLP_METRICS_ENDPOINT_ENV), std.sys.Env.var(OTLP_SERVICE_NAME_ENV), std.sys.Env.var(OTLP_TIMEOUT_ENV))
+}
+
+priv fn safe_json_f64(v: f64) -> str { if v != v || v > 1.0e308 || v < -1.0e308 { "0" } else { "${v}" } }
+
+/// Encodes a single [[OtlpAttr]] in OTLP/HTTP JSON protobuf format.
+pub fn encode_attr_json(attr: OtlpAttr) -> str {
+    let val_json: str = match attr.value {
+        .StrVal { v } => "{\"stringValue\":${std.json.encode<str>(v)}}", .IntVal { v } => "{\"intValue\":\"${v}\"}",
+        .DoubleVal { v } => "{\"doubleValue\":${safe_json_f64(v)}}", .BoolVal { v } => "{\"boolValue\":${v}}",
+        .StrArrayVal { v } => { let arr: str = "{\"arrayValue\":{\"values\":["; for i in 0u64..v.len() { if i > 0u64 { arr.push(",") }; arr.push("{\"stringValue\":${std.json.encode<str>(v[i])}}") }; arr.push("]}}"); arr },
+    }
+    "{\"key\":${std.json.encode<str>(attr.key)},\"value\":${val_json}}"
+}
+priv fn encode_attrs_list(attrs: Vec<OtlpAttr>) -> str { let out: str = "["; for i in 0u64..attrs.len() { if i > 0u64 { out.push(",") }; out.push(encode_attr_json(attrs[i])) }; out.push("]"); out }
+priv fn resource_json(cfg: OtlpConfig) -> str {
+    "{\"attributes\":${encode_attrs_list([OtlpAttr { key: "service.name", value: .StrVal { v: cfg.service_name.clone() } }, OtlpAttr { key: "service.version", value: .StrVal { v: cfg.service_version.clone() } }])}}"
+}
+priv fn span_attributes(s: OtlpGenAiSpan) -> Vec<OtlpAttr> {
+    let attrs: Vec<OtlpAttr> = [
+        OtlpAttr { key: "gen_ai.operation.name", value: .StrVal { v: s.operation_name.clone() } }, OtlpAttr { key: "gen_ai.provider.name", value: .StrVal { v: s.provider_name.clone() } },
+        OtlpAttr { key: "gen_ai.request.model", value: .StrVal { v: s.request_model.clone() } }, OtlpAttr { key: "gen_ai.response.finish_reasons", value: .StrArrayVal { v: s.finish_reasons.clone() } },
+        OtlpAttr { key: "gen_ai.usage.input_tokens", value: .IntVal { v: s.input_tokens } }, OtlpAttr { key: "gen_ai.usage.output_tokens", value: .IntVal { v: s.output_tokens } },
+    ]
+    if !s.response_model.is_empty() { attrs.push(OtlpAttr { key: "gen_ai.response.model", value: .StrVal { v: s.response_model.clone() } }) }
+    if !s.response_id.is_empty() { attrs.push(OtlpAttr { key: "gen_ai.response.id", value: .StrVal { v: s.response_id.clone() } }) }
+    if s.cached_tokens > 0u64 { attrs.push(OtlpAttr { key: "gen_ai.usage.cache_read.input_tokens", value: .IntVal { v: s.cached_tokens } }) }
+    if s.reasoning_tokens > 0u64 { attrs.push(OtlpAttr { key: "gen_ai.usage.reasoning_tokens", value: .IntVal { v: s.reasoning_tokens } }) }
+    if s.ttft_ms > 0u64 { attrs.push(OtlpAttr { key: "bloodpool.ttft_ms", value: .IntVal { v: s.ttft_ms } }) }
+    if !s.error_type.is_empty() { attrs.push(OtlpAttr { key: "error.type", value: .StrVal { v: s.error_type.clone() } }) }
+    attrs
+}
+
+/// Encodes an [[OtlpGenAiSpan]]; `gen_ai.response.finish_reasons` is always an `arrayValue`.
+pub fn encode_span_json(s: OtlpGenAiSpan) -> str {
+    let span_name: str = if s.name.is_empty() { "${s.operation_name} ${s.request_model}" } else { s.name }
+    let out: str = "{\"traceId\":${std.json.encode<str>(s.trace_id)},\"spanId\":${std.json.encode<str>(s.span_id)}"
+    if !s.parent_span_id.is_empty() { out.push(",\"parentSpanId\":${std.json.encode<str>(s.parent_span_id)}") }
+    out.push(",\"name\":${std.json.encode<str>(span_name)},\"kind\":${OTLP_SPAN_KIND_CLIENT},\"startTimeUnixNano\":\"${s.start_time_unix_nano}\",\"endTimeUnixNano\":\"${s.end_time_unix_nano}\",\"attributes\":${encode_attrs_list(span_attributes(s))}")
+    let status_json: str = match s.status { .Unset => "{\"code\":${OTLP_STATUS_UNSET}}", .Ok => "{\"code\":${OTLP_STATUS_OK}}", .Error { message } => "{\"code\":${OTLP_STATUS_ERROR},\"message\":${std.json.encode<str>(message)}}" }
+    out.push(",\"status\":${status_json}}"); out
+}
+/// Encodes spans into an OTLP/HTTP JSON `ExportTraceServiceRequest` body.
+pub fn encode_traces_payload(cfg: OtlpConfig, spans: Vec<OtlpGenAiSpan>) -> str {
+    let out: str = "{\"resourceSpans\":[{\"resource\":${resource_json(cfg)},\"scopeSpans\":[{\"scope\":{\"name\":${std.json.encode<str>(DEFAULT_OTLP_SCOPE_NAME)},\"version\":${std.json.encode<str>(DEFAULT_OTLP_SCOPE_VERSION)}},\"spans\":["
+    for i in 0u64..spans.len() { if i > 0u64 { out.push(",") }; out.push(encode_span_json(spans[i])) }; out.push("]}]}]}"); out
+}
+
+priv fn base_metric_attrs(inp: OtlpGenAiMetricsInput, extra_type: Option<str>) -> Vec<OtlpAttr> {
+    let attrs: Vec<OtlpAttr> = [OtlpAttr { key: "gen_ai.operation.name", value: .StrVal { v: inp.operation_name.clone() } }, OtlpAttr { key: "gen_ai.provider.name", value: .StrVal { v: inp.provider_name.clone() } }, OtlpAttr { key: "gen_ai.request.model", value: .StrVal { v: inp.request_model.clone() } }]
+    if extra_type is .Some(tt) { attrs.push(OtlpAttr { key: "gen_ai.token.type", value: .StrVal { v: tt.clone() } }) }
+    attrs
+}
+/// Expands a GenAI call summary into canonical OTel GenAI token-usage and duration metrics.
+pub fn build_genai_metrics(inp: OtlpGenAiMetricsInput) -> Vec<OtlpMetric> {
+    let pts: Vec<OtlpMetricPoint> = [
+        OtlpMetricPoint { attrs: base_metric_attrs(inp, .Some("input")), start_time_unix_nano: inp.start_time_unix_nano, time_unix_nano: inp.time_unix_nano, int_value: inp.input_tokens },
+        OtlpMetricPoint { attrs: base_metric_attrs(inp, .Some("output")), start_time_unix_nano: inp.start_time_unix_nano, time_unix_nano: inp.time_unix_nano, int_value: inp.output_tokens },
+        OtlpMetricPoint { attrs: base_metric_attrs(inp, .Some("cache_read")), start_time_unix_nano: inp.start_time_unix_nano, time_unix_nano: inp.time_unix_nano, int_value: inp.cached_tokens },
+    ]
+    let out: Vec<OtlpMetric> = [
+        OtlpMetric { name: "gen_ai.client.token.usage", unit: "{token}", kind: .SumInt { is_monotonic: true, temporality: OTLP_AGG_TEMPORALITY_DELTA }, points: pts },
+        OtlpMetric { name: "gen_ai.client.operation.duration", unit: "s", kind: .GaugeDouble, points: [OtlpMetricPoint { attrs: base_metric_attrs(inp, .None), start_time_unix_nano: inp.start_time_unix_nano, time_unix_nano: inp.time_unix_nano, double_value: inp.duration_ms.to_f64() / 1000.0 }] },
+    ]
+    if inp.ttft_ms > 0u64 { out.push(OtlpMetric { name: "gen_ai.server.time_to_first_token", unit: "s", kind: .GaugeDouble, points: [OtlpMetricPoint { attrs: base_metric_attrs(inp, .None), start_time_unix_nano: inp.start_time_unix_nano, time_unix_nano: inp.time_unix_nano, double_value: inp.ttft_ms.to_f64() / 1000.0 }] }) }
+    out
+}
+priv fn encode_metric_json(m: OtlpMetric) -> str {
+    let out: str = "{\"name\":${std.json.encode<str>(m.name)},\"unit\":${std.json.encode<str>(m.unit)},"; let pts: str = "["
+    for i in 0u64..m.points.len() {
+        if i > 0u64 { pts.push(",") }
+        let p = m.points[i]; let val_kv: str = match m.kind { .GaugeDouble => "\"asDouble\":${safe_json_f64(p.double_value)}", _ => "\"asInt\":\"${p.int_value}\"" }
+        pts.push("{\"attributes\":${encode_attrs_list(p.attrs)},\"startTimeUnixNano\":\"${p.start_time_unix_nano}\",\"timeUnixNano\":\"${p.time_unix_nano}\",${val_kv}}")
+    }
+    pts.push("]")
+    match m.kind { .SumInt { is_monotonic, temporality } => out.push("\"sum\":{\"aggregationTemporality\":${temporality},\"isMonotonic\":${is_monotonic},\"dataPoints\":${pts}}}"), .GaugeInt | .GaugeDouble => out.push("\"gauge\":{\"dataPoints\":${pts}}}") }
+    out
+}
+/// Encodes metrics into an OTLP/HTTP JSON `ExportMetricsServiceRequest` body.
+pub fn encode_metrics_payload(cfg: OtlpConfig, metrics: Vec<OtlpMetric>) -> str {
+    let out: str = "{\"resourceMetrics\":[{\"resource\":${resource_json(cfg)},\"scopeMetrics\":[{\"scope\":{\"name\":${std.json.encode<str>(DEFAULT_OTLP_SCOPE_NAME)},\"version\":${std.json.encode<str>(DEFAULT_OTLP_SCOPE_VERSION)}},\"metrics\":["
+    for i in 0u64..metrics.len() { if i > 0u64 { out.push(",") }; out.push(encode_metric_json(metrics[i])) }; out.push("]}]}]}"); out
+}
+
+/// Hardened redirect policy refusing all automatic redirects for OTLP/HTTP requests.
+pub fn otlp_redirect_config() -> http.RedirectConfig { http.RedirectConfig { max_redirects: 0u32, strip_sensitive_cross_origin: true, allow_https_downgrade: false } }
+priv fn validate_otlp_headers(headers: Map<str, str>) fails { OtlpEndpointError } {
+    let ks = headers.keys_view()
+    for i in 0u64..ks.len() {
+        let k = ks[i]
+        if k.trim().is_empty() || otlp_header_bad_char(k, true) { fail .Malformed { reason: "invalid header name" } }
+        if bloodpool.model.is_credential_header_name(k) { fail .Malformed { reason: "credential header forbidden in extra_headers" } }
+        if headers.get_view(k) is .Some(v) && otlp_header_bad_char(v, false) { fail .Malformed { reason: "header value contains control char" } }
+    }
+}
+/// Builds a hardened `http.ClientRequest` with finite timeouts and optional credential custody.
+pub fn build_otlp_request(cfg: OtlpConfig, target_url: str, json_body: str, cred: Option<bloodpool.model.SecretCredential>) -> http.ClientRequest fails { OtlpEndpointError } {
+    let _ = parse_and_validate_endpoint(target_url, cfg.loopback_only, cfg.allow_insecure_remote)?
+    validate_otlp_headers(cfg.extra_headers)?
+    let timeout = http.ClientTimeout { connect_ms: cfg.timeout_ms, headers_ms: cfg.timeout_ms, total_ms: cfg.timeout_ms, idle_ms: cfg.timeout_ms }
+    let req: http.ClientRequest = http.ClientRequest.post(target_url).with_json_body(json_body).with_timeout(timeout).with_max_response_bytes(cfg.max_response_bytes)
+    let ks = cfg.extra_headers.keys_view()
+    for i in 0u64..ks.len() { let k = ks[i]; if cfg.extra_headers.get_view(k) is .Some(v) { req = req.with_header(k, v) catch { _ => fail .Malformed { reason: "invalid header" } } } }
+    if cred is .Some(c) {
+        let hdr_val: str = bloodpool.model.SecretCredential.with_bytes<str>(c, { bs => std.text.from_utf8_slice(bs) catch { _ => "" } })
+        if hdr_val.is_empty() { std.text.zeroize(mut hdr_val); fail .Malformed { reason: "empty credential" } }
+        let res: Result<http.ClientRequest, http.InvalidHeader> = try { req.with_bearer(hdr_val)? }
+        std.text.zeroize(mut hdr_val)
+        req = match move res { .Ok(r) => r, .Err(_) => fail .Malformed { reason: "invalid auth header" } }
+    }
+    req
+}
+priv fn map_otlp_client_err(e: http.ClientError) -> OtlpExportOutcome {
+    let opt_status: Option<u16> = http.ClientError.status(e)
+    match e {
+        .Request { kind, .. } => match kind { .TooManyRedirects { .. } => .NoOpRedirectBlocked { status_code: 302u16 }, .Timeout { .. } => .NoOpTimedOut, _ => .NoOpTransportFailed },
+        .Response { .. } => match opt_status { .Some(code) => if http.is_redirect(code) { .NoOpRedirectBlocked { status_code: code } } else { .NoOpRejected { status_code: code } }, .None => .NoOpTransportFailed },
+    }
+}
+priv fn record_noop(mut st: OtlpStats, outcome: OtlpExportOutcome) {
+    match outcome {
+        .NoOpDisabled => st.noop_disabled = st.noop_disabled + 1u64, .NoOpInvalidConfig | .NoOpInvalidEndpoint => st.noop_invalid = st.noop_invalid + 1u64,
+        .NoOpInsecureEndpoint => st.noop_insecure = st.noop_insecure + 1u64, .NoOpTimedOut => st.noop_timed_out = st.noop_timed_out + 1u64,
+        .NoOpRedirectBlocked { status_code } => { st.noop_redirect = st.noop_redirect + 1u64; st.last_status_code = status_code },
+        .NoOpTransportFailed => st.noop_transport = st.noop_transport + 1u64,
+        .NoOpRejected { status_code } => { st.noop_rejected = st.noop_rejected + 1u64; st.last_status_code = status_code }, .Exported { .. } => (),
+    }
+}
+priv fn post_otlp_json(move e: OtlpExporter, signal: OtlpSignal, item_count: u64, payload: str, cred: Option<bloodpool.model.SecretCredential>) -> (OtlpExporter, OtlpExportOutcome) needs { http.Client } {
+    if !e.config.enabled || item_count == 0u64 { record_noop(mut e.stats, .NoOpDisabled); return (e, .NoOpDisabled) }
+    if e.config.timeout_ms == 0u64 || e.config.max_response_bytes == 0u64 { record_noop(mut e.stats, .NoOpInvalidConfig); return (e, .NoOpInvalidConfig) }
+    let target_url: str = resolve_otlp_endpoint(e.config, signal)
+    if target_url.is_empty() { record_noop(mut e.stats, .NoOpDisabled); return (e, .NoOpDisabled) }
+    let req: http.ClientRequest = match try { build_otlp_request(e.config, target_url, payload, cred)? } {
+        .Ok(r) => r, .Err(.InsecureRemote) | .Err(.LoopbackRequired) => { record_noop(mut e.stats, .NoOpInsecureEndpoint); return (e, .NoOpInsecureEndpoint) },
+        .Err(_) => { record_noop(mut e.stats, .NoOpInvalidEndpoint); return (e, .NoOpInvalidEndpoint) },
+    }
+    let body_len: u64 = payload.len()
+    match try { http.execute_with_redirects(req, otlp_redirect_config())? } {
+        .Ok(resp) => {
+            e.stats.last_status_code = resp.status
+            if http.is_redirect(resp.status) { let o = OtlpExportOutcome.NoOpRedirectBlocked { status_code: resp.status }; record_noop(mut e.stats, o); (e, o) }
+            else if resp.is_ok() {
+                e.stats.exported_batches = e.stats.exported_batches + 1u64; e.stats.bytes_sent = e.stats.bytes_sent + body_len
+                if signal == .Traces { e.stats.exported_spans = e.stats.exported_spans + item_count } else { e.stats.exported_metrics = e.stats.exported_metrics + item_count }
+                (e, .Exported { status_code: resp.status, bytes_sent: body_len })
+            } else { let o = OtlpExportOutcome.NoOpRejected { status_code: resp.status }; record_noop(mut e.stats, o); (e, o) }
+        },
+        .Err(err) => { let o = map_otlp_client_err(err); record_noop(mut e.stats, o); (e, o) },
+    }
+}
+/// Exports GenAI spans to `/v1/traces` with an optional credential and returns updated stats.
+pub fn OtlpExporter.export_spans_with_cred(move e: OtlpExporter, spans: Vec<OtlpGenAiSpan>, cred: Option<bloodpool.model.SecretCredential>) -> (OtlpExporter, OtlpExportOutcome) needs { http.Client } {
+    let payload: str = encode_traces_payload(e.config, spans); post_otlp_json(move e, .Traces, spans.len(), payload, cred)
+}
+/// Exports GenAI spans to `/v1/traces` without a credential.
+pub fn OtlpExporter.export_spans(move e: OtlpExporter, spans: Vec<OtlpGenAiSpan>) -> (OtlpExporter, OtlpExportOutcome) needs { http.Client } {
+    let none_cred: Option<bloodpool.model.SecretCredential> = .None; defer { if move none_cred is .Some(c) { bloodpool.model.SecretCredential.wipe(move c) } }
+    OtlpExporter.export_spans_with_cred(move e, spans, none_cred)
+}
+/// Exports GenAI metrics to `/v1/metrics` with an optional credential and returns updated stats.
+pub fn OtlpExporter.export_metrics_with_cred(move e: OtlpExporter, metrics: Vec<OtlpMetric>, cred: Option<bloodpool.model.SecretCredential>) -> (OtlpExporter, OtlpExportOutcome) needs { http.Client } {
+    let payload: str = encode_metrics_payload(e.config, metrics); post_otlp_json(move e, .Metrics, metrics.len(), payload, cred)
+}
+/// Exports GenAI metrics to `/v1/metrics` without a credential.
+pub fn OtlpExporter.export_metrics(move e: OtlpExporter, metrics: Vec<OtlpMetric>) -> (OtlpExporter, OtlpExportOutcome) needs { http.Client } {
+    let none_cred: Option<bloodpool.model.SecretCredential> = .None; defer { if move none_cred is .Some(c) { bloodpool.model.SecretCredential.wipe(move c) } }
+    OtlpExporter.export_metrics_with_cred(move e, metrics, none_cred)
+}

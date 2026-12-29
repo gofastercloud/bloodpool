@@ -1,0 +1,275 @@
+/// Deterministic unit tests for `bloodpool.telemetry.otlp`.
+/// Zero wall-clock sleeps, zero `pub` items, and direct assertions using `http.Client.Stub`.
+namespace bloodpool.telemetry
+
+fn synth_hdr_probe(prefix: str, suffix: str) -> str {
+    let out: str = prefix.clone()
+    out.push("-")
+    out.push(suffix)
+    out
+}
+
+fn sample_span(reasons: Vec<str>) -> OtlpGenAiSpan {
+    OtlpGenAiSpan {
+        trace_id: "0123456789abcdef0123456789abcdef",
+        span_id: "0123456789abcdef",
+        parent_span_id: "fedcba9876543210",
+        name: "chat matilda-1",
+        operation_name: "chat",
+        provider_name: "matilda_au",
+        request_model: "matilda-1",
+        response_model: "matilda-1-2026",
+        response_id: "resp_abc123",
+        finish_reasons: reasons.clone(),
+        input_tokens: 120u64,
+        output_tokens: 45u64,
+        cached_tokens: 30u64,
+        reasoning_tokens: 12u64,
+        ttft_ms: 85u64,
+        error_type: "",
+        start_time_unix_nano: 1_000_000u64,
+        end_time_unix_nano: 2_500_000u64,
+        status: .Ok,
+    }
+}
+
+fn sample_metrics_input() -> OtlpGenAiMetricsInput {
+    OtlpGenAiMetricsInput {
+        operation_name: "chat",
+        provider_name: "matilda_au",
+        request_model: "matilda-1",
+        input_tokens: 120u64,
+        output_tokens: 45u64,
+        cached_tokens: 30u64,
+        duration_ms: 1_500u64,
+        ttft_ms: 250u64,
+        start_time_unix_nano: 1_000_000u64,
+        time_unix_nano: 2_500_000u64,
+    }
+}
+
+fn ok_json_route(path: str, status: u16) -> http.StubRoute {
+    http.StubRoute.text(http.Method.Post, http.StubMatch.Exact { path: path.clone() }, status, "{}")
+}
+
+fn j_raw(raw: str, k: str) -> Option<str> {
+    try { .Some(std.text.from_utf8_slice(std.json.Cursor.new(raw).field(k)?.raw()?)?) } catch { _ => .None }
+}
+
+fn j_idx(raw: str, idx: u64) -> Option<str> {
+    try { .Some(std.text.from_utf8_slice(std.json.Cursor.new(raw).index(idx)?.raw()?)?) } catch { _ => .None }
+}
+
+fn j_str(raw: str, k: str) -> Option<str> {
+    try { .Some(std.json.Cursor.new(raw).field(k)?.as_str()?) } catch { _ => .None }
+}
+
+test "exact loopback host check accepts canonical 127.0.0.1, localhost, and [::1]" {
+    assert(is_exact_loopback_host("127.0.0.1"))
+    assert(is_exact_loopback_host("localhost"))
+    assert(is_exact_loopback_host("LOCALHOST"))
+    assert(is_exact_loopback_host("[::1]"))
+    assert(try { parse_and_validate_endpoint("http://127.0.0.1:4318", false, false)? } is .Ok(_))
+    assert(try { parse_and_validate_endpoint("http://localhost:4318/v1/traces", false, false)? } is .Ok(_))
+    assert(try { parse_and_validate_endpoint("http://[::1]:4318", true, false)? } is .Ok(_))
+    assert(try { parse_and_validate_endpoint("https://otel.example.test:4318", false, false)? } is .Ok(_))
+}
+
+test "exact loopback host check rejects lookalikes, trailing dots, and obfuscated forms" {
+    let lookalikes: Vec<str> = [
+        "", "127.0.0.2", "127.0.1.1", "127.0.0.10", "127.1", "0.0.0.0",
+        "127.0.0.1.evil.test", "127.0.0.1-evil", "evil.127.0.0.1",
+        "localhost.", "localhost.evil.test", "sub.localhost", "localhost1", "notlocalhost",
+        "::1", "[::1].evil.test", "[::10]", "[::2]", "[0:0:0:0:0:0:0:1]", "[::ffff:127.0.0.1]",
+        "2130706433", "0x7f000001", "0177.0.0.1", "localhost ", "127.0.0.1\\evil",
+    ]
+    for h in lookalikes {
+        assert(!is_exact_loopback_host(h))
+    }
+
+    let bad_urls: Vec<str> = [
+        "http://127.0.0.2:4318",
+        "http://localhost.evil.test:4318",
+        "http://127.0.0.1.nip.io:4318",
+        "http://localhost.:4318",
+        "http://[::ffff:127.0.0.1]:4318",
+        "http://[::1].evil.test:4318",
+        "http://collector.example.test:4318",
+        "http://localhost@evil.test:4318",
+        "http://127.0.0.1%2eevil.test:4318",
+        "ftp://127.0.0.1:4318",
+        "http://[::1]:0",
+        "http://[::1]:99999",
+        "http://[::1]extra",
+        "not-a-url",
+        "",
+    ]
+    for u in bad_urls {
+        assert(try { parse_and_validate_endpoint(u, false, false)? } is .Err(_))
+    }
+    assert(try { parse_and_validate_endpoint("https://otel.example.test:4318", true, false)? } is .Err(.LoopbackRequired))
+    assert(try { parse_and_validate_endpoint("http://otel.example.test:4318", false, false)? } is .Err(.InsecureRemote))
+    assert(try { parse_and_validate_endpoint("http://localhost@evil.test:4318", false, false)? } is .Err(.UserInfoForbidden))
+    let err_shown: str = std.text.show(OtlpEndpointError.UnsupportedScheme)
+    assert(err_shown.contains(bloodpool.model.REDACTED_VALUE))
+}
+
+test "resolve_signal_url strips trailing '?', '#', query, fragment, and duplicate suffix" {
+    assert(resolve_signal_url("http://127.0.0.1:4318", OTLP_TRACES_PATH) == "http://127.0.0.1:4318/v1/traces")
+    assert(resolve_signal_url("http://127.0.0.1:4318/", OTLP_METRICS_PATH) == "http://127.0.0.1:4318/v1/metrics")
+    assert(resolve_signal_url("http://127.0.0.1:4318?", OTLP_TRACES_PATH) == "http://127.0.0.1:4318/v1/traces")
+    assert(resolve_signal_url("http://127.0.0.1:4318#", OTLP_TRACES_PATH) == "http://127.0.0.1:4318/v1/traces")
+    assert(resolve_signal_url("http://127.0.0.1:4318/?", OTLP_METRICS_PATH) == "http://127.0.0.1:4318/v1/metrics")
+    assert(resolve_signal_url("http://127.0.0.1:4318/#", OTLP_METRICS_PATH) == "http://127.0.0.1:4318/v1/metrics")
+    assert(resolve_signal_url("http://127.0.0.1:4318/?#/", OTLP_TRACES_PATH) == "http://127.0.0.1:4318/v1/traces")
+    assert(resolve_signal_url("http://127.0.0.1:4318/otel?a=1#frag", OTLP_TRACES_PATH) == "http://127.0.0.1:4318/otel/v1/traces")
+    assert(resolve_signal_url("http://127.0.0.1:4318/otel#sec", OTLP_METRICS_PATH) == "http://127.0.0.1:4318/otel/v1/metrics")
+    assert(resolve_signal_url("http://127.0.0.1:4318/v1/traces?", OTLP_TRACES_PATH) == "http://127.0.0.1:4318/v1/traces")
+    assert(resolve_signal_url("http://127.0.0.1:4318/v1/metrics#top", OTLP_METRICS_PATH) == "http://127.0.0.1:4318/v1/metrics")
+    assert(resolve_signal_url("http://127.0.0.1:4318/custom", "v1/traces") == "http://127.0.0.1:4318/custom/v1/traces")
+    assert(resolve_signal_url("   ", OTLP_TRACES_PATH) == "")
+}
+
+test "gen_ai.response.finish_reasons is emitted as a real OTLP JSON arrayValue" {
+    let cfg = OtlpConfig.enabled_for("http://127.0.0.1:4318")
+    let payload: str = encode_traces_payload(cfg, [sample_span(["tool_calls", "stop"])])
+
+    let rs0: str = j_idx(j_raw(payload, "resourceSpans") ?? "", 0u64) ?? ""
+    let ss0: str = j_idx(j_raw(rs0, "scopeSpans") ?? "", 0u64) ?? ""
+    let sp0: str = j_idx(j_raw(ss0, "spans") ?? "", 0u64) ?? ""
+    let attrs: str = j_raw(sp0, "attributes") ?? ""
+
+    let found_array: bool = false
+    let idx: u64 = 0u64
+    while j_idx(attrs, idx) is .Some(entry) {
+        if j_str(entry, "key") == .Some("gen_ai.response.finish_reasons") {
+            let val: str = j_raw(entry, "value") ?? ""
+            let arr_obj: str = j_raw(val, "arrayValue") ?? ""
+            let vals: str = j_raw(arr_obj, "values") ?? ""
+            let v0: str = j_idx(vals, 0u64) ?? ""
+            let v1: str = j_idx(vals, 1u64) ?? ""
+            assert(j_str(v0, "stringValue") == .Some("tool_calls"))
+            assert(j_str(v1, "stringValue") == .Some("stop"))
+            assert(j_str(val, "stringValue").is_none())
+            found_array = true
+        }
+        idx = idx + 1u64
+    }
+    assert(found_array)
+    assert(payload.contains("\"gen_ai.usage.cache_read.input_tokens\""))
+    assert(payload.contains("\"kind\":3"))
+    assert(payload.contains("\"startTimeUnixNano\":\"1000000\""))
+
+    // Empty finish_reasons still emits an empty JSON array, never a scalar string.
+    let empty_payload: str = encode_span_json(sample_span(Vec.new<str>()))
+    assert(empty_payload.contains("{\"key\":\"gen_ai.response.finish_reasons\",\"value\":{\"arrayValue\":{\"values\":[]}}}"))
+}
+
+test "build_genai_metrics and encode_metrics_payload emit valid OTLP JSON metrics" {
+    let cfg = OtlpConfig.enabled_for("http://127.0.0.1:4318")
+    let metrics = build_genai_metrics(sample_metrics_input())
+    assert(metrics.len() == 3u64)
+    let payload: str = encode_metrics_payload(cfg, metrics)
+    assert(payload.contains("\"resourceMetrics\""))
+    assert(payload.contains("\"gen_ai.client.token.usage\""))
+    assert(payload.contains("\"gen_ai.client.operation.duration\""))
+    assert(payload.contains("\"gen_ai.server.time_to_first_token\""))
+    assert(payload.contains("\"asInt\":\"120\""))
+    assert(payload.contains("\"asInt\":\"30\""))
+    assert(payload.contains("\"gen_ai.token.type\""))
+
+    let rm0: str = j_idx(j_raw(payload, "resourceMetrics") ?? "", 0u64) ?? ""
+    let sm0: str = j_idx(j_raw(rm0, "scopeMetrics") ?? "", 0u64) ?? ""
+    let m0: str = j_idx(j_raw(sm0, "metrics") ?? "", 0u64) ?? ""
+    assert(j_str(m0, "name") == .Some("gen_ai.client.token.usage"))
+}
+
+test "OtlpConfig Show redacts extra_headers and rejects credential headers" {
+    let hdr_val: str = synth_hdr_probe("otlpprobe", "7741mu")
+    let cfg = OtlpConfig.enabled_for("http://127.0.0.1:4318")
+    cfg.extra_headers.insert("x-collector-tenant", hdr_val.clone())
+    let shown: str = std.text.show(cfg)
+    assert(shown.contains("x-collector-tenant"))
+    assert(shown.contains(bloodpool.model.REDACTED_VALUE))
+    assert(!shown.contains(hdr_val))
+
+    let bad_cfg = OtlpConfig.enabled_for("http://127.0.0.1:4318")
+    bad_cfg.extra_headers.insert("Authorization", synth_hdr_probe("authprobe", "9912nu"))
+    let no_cred: Option<bloodpool.model.SecretCredential> = .None
+    defer { if move no_cred is .Some(c) { bloodpool.model.SecretCredential.wipe(move c) } }
+    assert(try { build_otlp_request(bad_cfg, "http://127.0.0.1:4318/v1/traces", "{}", no_cred)? } is .Err(.Malformed { .. }))
+
+    let ctl_cfg = OtlpConfig.enabled_for("http://127.0.0.1:4318")
+    ctl_cfg.extra_headers.insert("x-trace-note", "bad\r\nvalue")
+    let no_cred2: Option<bloodpool.model.SecretCredential> = .None
+    defer { if move no_cred2 is .Some(c) { bloodpool.model.SecretCredential.wipe(move c) } }
+    assert(try { build_otlp_request(ctl_cfg, "http://127.0.0.1:4318/v1/traces", "{}", no_cred2)? } is .Err(.Malformed { .. }))
+}
+
+test "resolve_otlp_config honours OTel env precedence and disabled mode" {
+    let off = resolve_otlp_config(false, .Some("http://127.0.0.1:4318"), .None, .None, .None, .None)
+    assert(!off.enabled)
+    let empty = resolve_otlp_config(true, .None, .None, .None, .None, .None)
+    assert(!empty.enabled)
+    let on = resolve_otlp_config(true, .Some("http://127.0.0.1:4318?"), .Some("http://localhost:4318/custom/traces#"), .None, .Some("gw-test"), .Some("2500"))
+    assert(on.enabled && on.service_name == "gw-test" && on.timeout_ms == 2_500u64)
+    assert(resolve_otlp_endpoint(on, .Traces) == "http://localhost:4318/custom/traces/v1/traces")
+    assert(resolve_otlp_endpoint(on, .Metrics) == "http://127.0.0.1:4318/v1/metrics")
+}
+
+test "OtlpExporter exports spans and metrics and persists stats via move-return" {
+    let cfg = OtlpConfig.enabled_for("http://127.0.0.1:4318/?")
+    let stub = http.ClientStubConfig.empty()
+        .with_route(ok_json_route("/v1/traces", 200u16))
+        .with_route(ok_json_route("/v1/metrics", 202u16))
+    let resp = bloodpool.model.ChatResponse {
+        request_id: "req-1", provider: "matilda_au", provider_kind: .MatildaAu,
+        provider_response_id: "m_1", model: "matilda-1", content: "ok",
+        tool_calls: Vec.new<bloodpool.model.ToolCall>(), finish_reason: .Stop,
+        usage: bloodpool.model.TokenUsage { input_tokens: 10u64, output_tokens: 4u64, cached_tokens: 2u64, reasoning_tokens: 0u64 },
+        ttft_ms: 15u64, duration_ms: 50u64,
+    }
+    let sp = OtlpGenAiSpan.from_response("0123456789abcdef0123456789abcdef", "0123456789abcdef", 10u64, 60u64, resp)
+    let e0 = OtlpExporter.new(cfg)
+    let (e2, o1, o2, sent_reqs) = provide { http.Client.Stub(stub) } {
+        let (mid, first) = OtlpExporter.export_spans(move e0, [sp])
+        let (fin, second) = OtlpExporter.export_metrics(move mid, build_genai_metrics(sample_metrics_input()))
+        (fin, first, second, http.ClientStubCtrl.request_count())
+    }
+    assert(OtlpExportOutcome.is_exported(o1) && OtlpExportOutcome.is_exported(o2))
+    assert(sent_reqs == 2u64)
+    let st = OtlpExporter.stats(e2)
+    assert(st.exported_batches == 2u64 && st.exported_spans == 1u64 && st.exported_metrics == 3u64)
+    assert(st.bytes_sent > 0u64 && st.last_status_code == 202u16)
+}
+
+test "OtlpExporter degrades silently on disabled, insecure remote, redirect, and HTTP 503" {
+    let stub = http.ClientStubConfig.empty()
+    let (e_dis, o_dis, reqs_dis) = provide { http.Client.Stub(stub) } {
+        let (e, o) = OtlpExporter.export_spans(move OtlpExporter.new(OtlpConfig.disabled()), [sample_span(["stop"])])
+        (e, o, http.ClientStubCtrl.request_count())
+    }
+    assert(o_dis == .NoOpDisabled && OtlpExportOutcome.is_silent_noop(o_dis) && e_dis.stats.noop_disabled == 1u64 && reqs_dis == 0u64)
+
+    let remote_http = OtlpConfig.enabled_for("http://collector.example.test:4318")
+    let (e_ins, o_ins, reqs_ins) = provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let (e, o) = OtlpExporter.export_spans(move OtlpExporter.new(remote_http), [sample_span(["stop"])])
+        (e, o, http.ClientStubCtrl.request_count())
+    }
+    assert(o_ins == .NoOpInsecureEndpoint && e_ins.stats.noop_insecure == 1u64 && reqs_ins == 0u64)
+
+    let redir_hdrs = http.ClientHeaders.new()
+    redir_hdrs.set("location", "https://evil.example.test/collect") catch { _ => () }
+    let redir_stub = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(http.Method.Post, http.StubMatch.Exact { path: "/v1/traces" }, 302u16, redir_hdrs, []))
+    let (e_red, o_red) = provide { http.Client.Stub(redir_stub) } {
+        OtlpExporter.export_spans(move OtlpExporter.new(OtlpConfig.enabled_for("http://127.0.0.1:4318")), [sample_span(["stop"])])
+    }
+    assert(o_red == .NoOpRedirectBlocked { status_code: 302u16 } && e_red.stats.noop_redirect == 1u64)
+
+    let err_stub = http.ClientStubConfig.empty().with_route(ok_json_route("/v1/traces", 503u16))
+    let (e_rej, o_rej) = provide { http.Client.Stub(err_stub) } {
+        OtlpExporter.export_spans(move OtlpExporter.new(OtlpConfig.enabled_for("http://127.0.0.1:4318")), [sample_span(["stop"])])
+    }
+    assert(o_rej == .NoOpRejected { status_code: 503u16 } && e_rej.stats.noop_rejected == 1u64 && e_rej.stats.last_status_code == 503u16)
+}
