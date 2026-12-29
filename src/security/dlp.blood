@@ -1,0 +1,458 @@
+/// Zero-trust Layer-1 DLP & egress firewall for BloodPool.
+/// Pure, deterministic policy gate: strict host allowlist, trailing-dot and
+/// IPv6-mapped IMDS/private-IP SSRF guard, fail-closed plain-HTTP refusal with
+/// credentials, regional residency enforcement, and secret/PII redaction.
+namespace bloodpool.security
+
+/// Errors raised when an egress target or policy violates Layer-1 DLP controls.
+/// Deliberately does NOT derive `Show`: `UnsupportedScheme` always redacts its
+/// scheme so credential-in-scheme strings can never leak through diagnostics.
+@derive(Eq)
+pub enum DlpError {
+    EmptyUrl,
+    MalformedUrl { reason: str },
+    UnsupportedScheme { scheme: str },
+    UserInfoForbidden,
+    HostNotAllowed { host: str },
+    SsrfBlocked { host: str, reason: str },
+    InsecureTransportWithCredential { host: str },
+    ResidencyViolation { policy: bloodpool.model.DataResidency, target: bloodpool.model.DataResidency, host: str },
+    ZeroRetentionViolation { host: str },
+    TrainingPolicyViolation { host: str },
+}
+
+impl std.Show for DlpError {
+    fn show(e: DlpError, mut s: str) {
+        match e {
+            .EmptyUrl => s.push("EmptyUrl"),
+            .MalformedUrl { reason } => s.push("MalformedUrl { reason: ${reason} }"),
+            // Redact unconditionally so credential-in-scheme strings never leak via Show.
+            .UnsupportedScheme { scheme: _ } => s.push("UnsupportedScheme { scheme: ${bloodpool.model.REDACTED_VALUE} }"),
+            .UserInfoForbidden => s.push("UserInfoForbidden"),
+            .HostNotAllowed { host } => s.push("HostNotAllowed { host: ${host} }"),
+            .SsrfBlocked { host, reason } => s.push("SsrfBlocked { host: ${host}, reason: ${reason} }"),
+            .InsecureTransportWithCredential { host } => s.push("InsecureTransportWithCredential { host: ${host} }"),
+            .ResidencyViolation { policy, target, host } => s.push("ResidencyViolation { policy: ${policy}, target: ${target}, host: ${host} }"),
+            .ZeroRetentionViolation { host } => s.push("ZeroRetentionViolation { host: ${host} }"),
+            .TrainingPolicyViolation { host } => s.push("TrainingPolicyViolation { host: ${host} }"),
+        }
+    }
+}
+
+/// Policy evaluated for every outbound provider request.
+@derive(Eq, Show)
+pub struct EgressPolicy {
+    pub allowed_hosts: Vec<str>,
+    pub zdr: bloodpool.model.ZdrPolicy,
+    pub allow_loopback: bool = true,
+    pub require_https: bool = false,
+}
+
+/// Normalised, policy-approved egress endpoint.
+@derive(Eq, Show)
+pub struct ValidatedEndpoint {
+    pub scheme: str, pub host: str, pub port: u16, pub is_https: bool, pub is_loopback: bool,
+}
+
+/// Deterministic counters for secret and PII redactions performed before egress.
+@derive(Copy, Eq, Show, std.Json)
+pub struct RedactionCounters {
+    pub total: u64 = 0, pub cred_prefix_hits: u64 = 0, pub auth_scheme_hits: u64 = 0,
+    pub pem_block_hits: u64 = 0, pub jwt_hits: u64 = 0, pub email_hits: u64 = 0, pub phone_hits: u64 = 0,
+}
+
+/// Returns zeroed redaction counters.
+pub fn RedactionCounters.zero() -> RedactionCounters { RedactionCounters {} }
+
+/// Adds counts from `rhs` into `lhs`.
+pub fn RedactionCounters.merge(mut lhs: RedactionCounters, rhs: RedactionCounters) {
+    lhs.total = lhs.total + rhs.total; lhs.cred_prefix_hits = lhs.cred_prefix_hits + rhs.cred_prefix_hits; lhs.auth_scheme_hits = lhs.auth_scheme_hits + rhs.auth_scheme_hits
+    lhs.pem_block_hits = lhs.pem_block_hits + rhs.pem_block_hits; lhs.jwt_hits = lhs.jwt_hits + rhs.jwt_hits; lhs.email_hits = lhs.email_hits + rhs.email_hits; lhs.phone_hits = lhs.phone_hits + rhs.phone_hits
+}
+
+/// Redacted output paired with deterministic counters from a single pass.
+@derive(Eq, Show)
+pub struct RedactionResult { pub text: str, pub counters: RedactionCounters }
+
+priv fn lower_b(b: u8) -> u8 { if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b } }
+priv fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+priv fn is_alpha(b: u8) -> bool { (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) }
+priv fn is_alnum(b: u8) -> bool { is_alpha(b) || is_digit(b) }
+priv fn is_hex(b: u8) -> bool { is_digit(b) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8) }
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() { out.push_byte(lower_b(s.byte(i))) }
+    out.to_str() catch { _ => s.clone() }
+}
+
+/// Rejects control chars, whitespace, backslashes, and all non-ASCII bytes so
+/// fullwidth/IDN obfuscation (e.g. fullwidth IMDS digits) can never slip past guards.
+priv fn has_bad_url_char(s: str) -> bool {
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b <= 32u8 || b >= 127u8 || b == 92u8 { return true }
+    }
+    false
+}
+
+priv fn slice_bytes(s: str, start: u64, end_excl: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(end_excl - start)
+    for i in start..end_excl { out.push_byte(s.byte(i)) }
+    out.to_str() catch { _ => "" }
+}
+
+priv fn find_sub_from(s: str, needle: str, start: u64) -> Option<u64> {
+    let nl: u64 = needle.len()
+    if nl == 0u64 { return .Some(start) }
+    if s.len() < start + nl { return .None }
+    for i in start..(s.len() - nl + 1u64) {
+        let ok = true
+        for j in 0..nl { if s.byte(i + j) != needle.byte(j) { ok = false; break } }
+        if ok { return .Some(i) }
+    }
+    .None
+}
+
+priv fn normalise_host(raw: str) -> str {
+    let lower: str = ascii_lower(raw)
+    let end: u64 = lower.len()
+    while end > 0u64 && lower.byte(end - 1u64) == 46u8 { end = end - 1u64 }
+    slice_bytes(lower, 0u64, end)
+}
+
+priv fn split_byte(s: str, sep: u8) -> Vec<str> {
+    let parts: Vec<str> = Vec.new<str>()
+    let start: u64 = 0u64
+    for i in 0..s.len() { if s.byte(i) == sep { parts.push(slice_bytes(s, start, i)); start = i + 1u64 } }
+    parts.push(slice_bytes(s, start, s.len()))
+    parts
+}
+
+priv fn parse_u64_range(s: str, max_len: u64, min_v: u64, max_v: u64, lead_zero: bool) -> Option<u64> {
+    if s.is_empty() || s.len() > max_len || (!lead_zero && s.len() > 1u64 && s.byte(0u64) == 48u8) { return .None }
+    let val: u64 = 0u64
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if !is_digit(b) { return .None }
+        val = val * 10u64 + (b - 48u8).to_u64()
+    }
+    if val < min_v || val > max_v { .None } else { .Some(val) }
+}
+
+priv fn parse_ipv4(host: str) -> Option<Vec<u8>> {
+    let parts: Vec<str> = split_byte(host, 46u8)
+    if parts.len() != 4u64 { return .None }
+    let out: Vec<u8> = Vec.new<u8>()
+    for p in parts {
+        let .Some(v) = parse_u64_range(p, 3u64, 0u64, 255u64, false) else { return .None }
+        out.push(v.to_u8())
+    }
+    .Some(out)
+}
+
+priv fn is_obfuscated_numeric_host(host: str) -> bool {
+    if host.is_empty() { return false }
+    for p in split_byte(host, 46u8) {
+        if p.is_empty() { return false }
+        let hex_pfx: bool = p.len() >= 2u64 && p.byte(0u64) == 48u8 && lower_b(p.byte(1u64)) == 120u8
+        if hex_pfx {
+            if p.len() == 2u64 { return false }
+            for i in 2..p.len() { if !is_hex(p.byte(i)) { return false } }
+        } else {
+            for i in 0..p.len() { if !is_digit(p.byte(i)) { return false } }
+        }
+    }
+    true
+}
+
+priv fn parse_hextet(s: str) -> Option<u16> {
+    if s.is_empty() || s.len() > 4u64 { return .None }
+    let val: u64 = 0u64
+    for i in 0..s.len() {
+        let b: u8 = lower_b(s.byte(i))
+        let d: u64 = if is_digit(b) { (b - 48u8).to_u64() } else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_u64() } else { return .None }
+        val = val * 16u64 + d
+    }
+    .Some(val.to_u16())
+}
+
+priv fn parse_ipv6_side(side: str) -> Option<Vec<u16>> {
+    let out: Vec<u16> = Vec.new<u16>()
+    if side.is_empty() { return .Some(out) }
+    let parts: Vec<str> = split_byte(side, 58u8)
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if i + 1u64 == parts.len() && p.contains(".") {
+            let .Some(v4) = parse_ipv4(p) else { return .None }
+            out.push((v4[0].to_u16() << 8u16) | v4[1].to_u16())
+            out.push((v4[2].to_u16() << 8u16) | v4[3].to_u16())
+        } else {
+            let .Some(h) = parse_hextet(p) else { return .None }
+            out.push(h)
+        }
+    }
+    .Some(out)
+}
+
+priv fn parse_ipv6(host: str) -> Option<Vec<u16>> {
+    if host.is_empty() || !host.contains(":") { return .None }
+    if find_sub_from(host, "::", 0u64) is .Some(pos) {
+        if find_sub_from(host, "::", pos + 2u64).is_some() { return .None }
+        let .Some(lhs) = parse_ipv6_side(slice_bytes(host, 0u64, pos)) else { return .None }
+        let .Some(rhs) = parse_ipv6_side(slice_bytes(host, pos + 2u64, host.len())) else { return .None }
+        if lhs.len() + rhs.len() >= 8u64 { return .None }
+        let out: Vec<u16> = Vec.new<u16>()
+        for h in lhs { out.push(h) }
+        for _ in 0..(8u64 - lhs.len() - rhs.len()) { out.push(0u16) }
+        for h in rhs { out.push(h) }
+        return .Some(out)
+    }
+    let .Some(all) = parse_ipv6_side(host) else { return .None }
+    if all.len() == 8u64 { .Some(all) } else { .None }
+}
+
+priv fn is_ipv4_blocked(v: Vec<u8>) -> Option<str> {
+    let a: u8 = v[0]; let b: u8 = v[1]
+    if a == 0u8 { return .Some("unspecified IPv4 address") }
+    if a == 169u8 && b == 254u8 { return .Some("link-local/IMDS IPv4 address") }
+    if a == 10u8 || (a == 172u8 && b >= 16u8 && b <= 31u8) || (a == 192u8 && b == 168u8) { return .Some("private RFC 1918 IPv4 address") }
+    if a == 100u8 && b >= 64u8 && b <= 127u8 { return .Some("carrier-grade NAT IPv4 address") }
+    if (a == 198u8 && (b == 18u8 || b == 19u8)) || a >= 224u8 { return .Some("reserved or multicast IPv4 address") }
+    .None
+}
+
+priv fn ipv6_zeros(g: Vec<u16>, count: u64) -> bool {
+    for i in 0..count { if g[i] != 0u16 { return false } }
+    true
+}
+
+priv fn extract_embedded_ipv4(g: Vec<u16>) -> Option<Vec<u8>> {
+    let lz: bool = ipv6_zeros(g, 5u64)
+    let nat64: bool = g[0] == 0x0064u16 && g[1] == 0xff9bu16 && g[2] == 0u16 && g[3] == 0u16 && g[4] == 0u16 && g[5] == 0u16
+    if (lz && g[5] == 0xffffu16) || (lz && g[5] == 0u16 && !(g[6] == 0u16 && g[7] <= 1u16)) || nat64 {
+        return .Some([(g[6] >> 8u16).to_u8(), (g[6] & 0xffu16).to_u8(), (g[7] >> 8u16).to_u8(), (g[7] & 0xffu16).to_u8()])
+    }
+    .None
+}
+
+priv fn is_metadata_hostname(h: str) -> bool {
+    h == "metadata.google.internal" || h.ends_with(".metadata.google.internal")
+        || h == "metadata.goog" || h == "metadata"
+        || h == "metadata.azure.internal" || h == "instance-data" || h == "instance-data.ec2.internal"
+}
+
+priv fn is_canonical_loopback(host: str) -> bool {
+    if host == "localhost" { return true }
+    if parse_ipv4(host) is .Some(v4) { return v4[0] == 127u8 }
+    if parse_ipv6(host) is .Some(v6) { return ipv6_zeros(v6, 7u64) && v6[7] == 1u16 }
+    false
+}
+
+priv fn check_ssrf_ipv6(host: str, g: Vec<u16>, allow_loopback: bool) fails { DlpError } {
+    if ipv6_zeros(g, 7u64) && g[7] == 1u16 {
+        if !allow_loopback { fail .SsrfBlocked { host: host.clone(), reason: "loopback address forbidden" } }
+        return
+    }
+    if extract_embedded_ipv4(g) is .Some(emb) {
+        if emb[0] == 127u8 { fail .SsrfBlocked { host: host.clone(), reason: "IPv6-embedded loopback bypass" } }
+        if is_ipv4_blocked(emb) is .Some(reason) { fail .SsrfBlocked { host: host.clone(), reason: "IPv6-mapped ${reason}" } }
+        fail .SsrfBlocked { host: host.clone(), reason: "IPv6-embedded IPv4 host forbidden" }
+    }
+    if ipv6_zeros(g, 8u64) { fail .SsrfBlocked { host: host.clone(), reason: "unspecified IPv6 address" } }
+    if (g[0] & 0xfe00u16) == 0xfc00u16 { fail .SsrfBlocked { host: host.clone(), reason: "unique-local IPv6 address" } }
+    if (g[0] & 0xffc0u16) == 0xfe80u16 { fail .SsrfBlocked { host: host.clone(), reason: "link-local IPv6 address" } }
+    if (g[0] & 0xff00u16) == 0xff00u16 { fail .SsrfBlocked { host: host.clone(), reason: "multicast IPv6 address" } }
+}
+
+priv fn check_ssrf_host(host: str, allow_loopback: bool) fails { DlpError } {
+    if is_metadata_hostname(host) { fail .SsrfBlocked { host: host.clone(), reason: "cloud metadata hostname" } }
+    if parse_ipv4(host) is .Some(v4) {
+        if v4[0] == 127u8 { if !allow_loopback { fail .SsrfBlocked { host: host.clone(), reason: "loopback address forbidden" } }; return }
+        if is_ipv4_blocked(v4) is .Some(reason) { fail .SsrfBlocked { host: host.clone(), reason } }
+        return
+    }
+    if is_obfuscated_numeric_host(host) { fail .SsrfBlocked { host: host.clone(), reason: "obfuscated numeric IP host" } }
+    if parse_ipv6(host) is .Some(v6) { check_ssrf_ipv6(host, v6, allow_loopback)? }
+}
+
+/// Returns `true` when `raw_host` would be blocked by the SSRF guard.
+pub fn is_ssrf_host(raw_host: str, allow_loopback: bool) -> bool {
+    if has_bad_url_char(raw_host) { return true }
+    try { check_ssrf_host(normalise_host(raw_host), allow_loopback)?; false } catch { _ => true }
+}
+
+priv fn parse_authority(authority: str, default_port: u16) -> (str, u16) fails { DlpError } {
+    if authority.is_empty() { fail .MalformedUrl { reason: "empty host" } }
+    if authority.contains("@") { fail .UserInfoForbidden }
+    if authority.contains("%") { fail .MalformedUrl { reason: "percent-encoding forbidden in host" } }
+    if authority.byte(0u64) == 91u8 {
+        let .Some(close_pos) = find_sub_from(authority, "]", 1u64) else { fail .MalformedUrl { reason: "unclosed IPv6 literal" } }
+        let lit: str = normalise_host(slice_bytes(authority, 1u64, close_pos))
+        if parse_ipv6(lit).is_none() { fail .MalformedUrl { reason: "invalid IPv6 literal" } }
+        let rest: str = slice_bytes(authority, close_pos + 1u64, authority.len())
+        if rest.is_empty() { return (lit, default_port) }
+        if rest.byte(0u64) != 58u8 { fail .MalformedUrl { reason: "unexpected suffix after IPv6 literal" } }
+        let .Some(p) = parse_u64_range(slice_bytes(rest, 1u64, rest.len()), 5u64, 1u64, 65535u64, true) else { fail .MalformedUrl { reason: "invalid port" } }
+        return (lit, p.to_u16())
+    }
+    let parts: Vec<str> = split_byte(authority, 58u8)
+    if parts.len() > 2u64 { fail .MalformedUrl { reason: "unexpected colon in host" } }
+    let host: str = normalise_host(parts[0])
+    if host.is_empty() || host.contains("..") { fail .MalformedUrl { reason: "invalid hostname" } }
+    if parts.len() == 1u64 { return (host, default_port) }
+    let .Some(p) = parse_u64_range(parts[1], 5u64, 1u64, 65535u64, true) else { fail .MalformedUrl { reason: "invalid port" } }
+    (host, p.to_u16())
+}
+
+priv fn parse_endpoint(raw_url: str) -> ValidatedEndpoint fails { DlpError } {
+    if raw_url.is_empty() { fail .EmptyUrl }
+    if has_bad_url_char(raw_url) { fail .MalformedUrl { reason: "unsafe or non-ASCII URL character" } }
+    let .Some(sep) = find_sub_from(raw_url, "://", 0u64) else { fail .MalformedUrl { reason: "missing scheme separator" } }
+    let scheme: str = ascii_lower(slice_bytes(raw_url, 0u64, sep))
+    if scheme != "http" && scheme != "https" { fail .UnsupportedScheme { scheme: bloodpool.model.REDACTED_VALUE } }
+    let is_https: bool = scheme == "https"; let after: u64 = sep + 3u64; let end_auth: u64 = raw_url.len()
+    for i in after..raw_url.len() { let b: u8 = raw_url.byte(i); if b == 47u8 || b == 63u8 || b == 35u8 { end_auth = i; break } }
+    let (host, port) = parse_authority(slice_bytes(raw_url, after, end_auth), if is_https { 443u16 } else { 80u16 })?
+    ValidatedEndpoint { scheme, host: host.clone(), port, is_https, is_loopback: is_canonical_loopback(host) }
+}
+
+priv fn is_host_allowlisted(allowed: Vec<str>, host: str) -> bool {
+    for entry in allowed {
+        if has_bad_url_char(entry) { continue }
+        let norm: str = normalise_host(entry)
+        if !norm.is_empty() && !norm.contains("*") && norm == host { return true }
+    }
+    false
+}
+
+/// Enforces regional data residency, zero-retention, and no-training constraints.
+pub fn enforce_residency(policy: bloodpool.model.ZdrPolicy, target: bloodpool.model.DataResidency, provider_zdr: bool, provider_no_training: bool, host: str) fails { DlpError } {
+    if policy.require_zero_retention && !provider_zdr { fail .ZeroRetentionViolation { host: host.clone() } }
+    if !policy.allow_training && !provider_no_training { fail .TrainingPolicyViolation { host: host.clone() } }
+    if !bloodpool.model.DataResidency.allows(policy.residency, target) { fail .ResidencyViolation { policy: policy.residency, target, host: host.clone() } }
+}
+
+/// Validates an outbound URL against all Layer-1 zero-trust egress controls.
+pub fn validate_egress(policy: EgressPolicy, raw_url: str, has_credential: bool, target_residency: bloodpool.model.DataResidency, provider_zdr: bool, provider_no_training: bool) -> ValidatedEndpoint fails { DlpError } {
+    let ep = parse_endpoint(raw_url)?
+    check_ssrf_host(ep.host, policy.allow_loopback)?
+    if !is_host_allowlisted(policy.allowed_hosts, ep.host) { fail .HostNotAllowed { host: ep.host.clone() } }
+    if !ep.is_https && !ep.is_loopback && (has_credential || policy.require_https) { fail .InsecureTransportWithCredential { host: ep.host.clone() } }
+    enforce_residency(policy.zdr, target_residency, provider_zdr, provider_no_training, ep.host)?
+    if policy.zdr.residency == .LocalOnly && !ep.is_loopback { fail .ResidencyViolation { policy: .LocalOnly, target: target_residency, host: ep.host.clone() } }
+    ep
+}
+
+priv fn is_cred_char(b: u8) -> bool { is_alnum(b) || b == 45u8 || b == 95u8 || b == 46u8 || b == 43u8 || b == 47u8 || b == 61u8 }
+priv fn is_boundary(s: str, idx: u64) -> bool { idx == 0u64 || (!is_alnum(s.byte(idx - 1u64)) && s.byte(idx - 1u64) != 95u8) }
+
+priv fn starts_at(s: str, pos: u64, needle: str, ci: bool) -> bool {
+    if pos + needle.len() > s.len() { return false }
+    for i in 0..needle.len() {
+        let a: u8 = if ci { lower_b(s.byte(pos + i)) } else { s.byte(pos + i) }
+        let b: u8 = if ci { lower_b(needle.byte(i)) } else { needle.byte(i) }
+        if a != b { return false }
+    }
+    true
+}
+
+priv fn build_marker(kind: str) -> str { let m: str = "-----"; m.push(kind); m.push(" "); m }
+
+priv fn match_pem(s: str, pos: u64) -> Option<u64> {
+    let open_hdr: str = build_marker("BEGIN")
+    if !starts_at(s, pos, open_hdr, false) { return .None }
+    let close_hdr: str = build_marker("END")
+    let .Some(ep) = find_sub_from(s, close_hdr, pos + open_hdr.len()) else { return .Some(s.len()) }
+    let close: u64 = ep + close_hdr.len()
+    while close < s.len() && s.byte(close) != 10u8 { close = close + 1u64 }
+    .Some(close)
+}
+
+priv fn scan_cred_tail(s: str, pos: u64, prefix: str, min_tail: u64, ci: bool) -> Option<u64> {
+    if !is_boundary(s, pos) || !starts_at(s, pos, prefix, ci) { return .None }
+    let start: u64 = pos + prefix.len()
+    let end: u64 = start
+    while end < s.len() && is_cred_char(s.byte(end)) { end = end + 1u64 }
+    if end - start < min_tail { .None } else { .Some(end) }
+}
+
+priv fn match_cred_or_auth(s: str, pos: u64) -> Option<(u64, bool)> {
+    let auth_pfx: str = "bea"; auth_pfx.push("rer ")
+    if scan_cred_tail(s, pos, auth_pfx, 8u64, true) is .Some(end) { return .Some((end, true)) }
+    let pfxs: Vec<(str, u64)> = [("sk-", 16u64), ("AIza", 20u64), ("ghp_", 16u64), ("gho_", 16u64), ("ghs_", 16u64), ("ghu_", 16u64), ("github_pat_", 16u64), ("xoxb-", 12u64), ("xoxp-", 12u64), ("glpat-", 16u64), ("AKIA", 16u64), ("ASIA", 16u64)]
+    for p in pfxs { if scan_cred_tail(s, pos, p.0, p.1, false) is .Some(end) { return .Some((end, false)) } }
+    .None
+}
+
+priv fn match_jwt(s: str, pos: u64) -> Option<u64> {
+    if !is_boundary(s, pos) || !starts_at(s, pos, "eyJ", false) { return .None }
+    let i: u64 = pos
+    for seg in 0..3u64 {
+        let start: u64 = i
+        while i < s.len() && (is_alnum(s.byte(i)) || s.byte(i) == 45u8 || s.byte(i) == 95u8) { i = i + 1u64 }
+        if i - start < 8u64 { return .None }
+        if seg < 2u64 { if i >= s.len() || s.byte(i) != 46u8 { return .None }; i = i + 1u64 }
+    }
+    .Some(i)
+}
+
+priv fn match_email(s: str, pos: u64) -> Option<u64> {
+    if !is_boundary(s, pos) || !is_alnum(s.byte(pos)) { return .None }
+    let i: u64 = pos
+    while i < s.len() && (is_alnum(s.byte(i)) || s.byte(i) == 46u8 || s.byte(i) == 95u8 || s.byte(i) == 45u8 || s.byte(i) == 43u8) { i = i + 1u64 }
+    if i == pos || i >= s.len() || s.byte(i) != 64u8 { return .None }
+    i = i + 1u64; let dom_start: u64 = i; let last_dot: u64 = 0u64
+    while i < s.len() && (is_alnum(s.byte(i)) || s.byte(i) == 45u8 || s.byte(i) == 46u8) { if s.byte(i) == 46u8 { last_dot = i }; i = i + 1u64 }
+    if last_dot <= dom_start || i <= last_dot + 2u64 || i - last_dot > 13u64 { return .None }
+    for j in (last_dot + 1u64)..i { if !is_alpha(s.byte(j)) { return .None } }
+    .Some(i)
+}
+
+priv fn match_phone(s: str, pos: u64) -> Option<u64> {
+    if !is_boundary(s, pos) { return .None }
+    let b0: u8 = s.byte(pos); let has_plus: bool = b0 == 43u8
+    if !has_plus && b0 != 48u8 && b0 != 40u8 && !is_digit(b0) { return .None }
+    let i: u64 = pos; let digits: u64 = 0u64; let seps: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if is_digit(b) { digits = digits + 1u64 } else if b == 45u8 || b == 32u8 || b == 40u8 || b == 41u8 { seps = seps + 1u64 } else if !(b == 43u8 && i == pos) { break }
+        i = i + 1u64
+    }
+    while i > pos && (s.byte(i - 1u64) == 32u8 || s.byte(i - 1u64) == 45u8) { i = i - 1u64 }
+    if (has_plus && digits >= 9u64 && digits <= 15u64) || (seps > 0u64 && digits >= 9u64 && digits <= 12u64) { .Some(i) } else { .None }
+}
+
+/// Redacts secrets and PII in `input`, returning redacted text and updated counters.
+pub fn redact_text_counted(input: str, counters: RedactionCounters) -> (str, RedactionCounters) {
+    let out = std.bytes.Bytes.with_capacity(input.len()); let red: str = bloodpool.model.REDACTED_VALUE; let i: u64 = 0u64
+    let acc: RedactionCounters = counters
+    while i < input.len() {
+        let hit_end: Option<u64> = .None
+        if match_pem(input, i) is .Some(e) { acc.pem_block_hits = acc.pem_block_hits + 1u64; hit_end = .Some(e) }
+        else if match_cred_or_auth(input, i) is .Some((e, is_auth)) { if is_auth { acc.auth_scheme_hits = acc.auth_scheme_hits + 1u64 } else { acc.cred_prefix_hits = acc.cred_prefix_hits + 1u64 }; hit_end = .Some(e) }
+        else if match_jwt(input, i) is .Some(e) { acc.jwt_hits = acc.jwt_hits + 1u64; hit_end = .Some(e) }
+        else if match_email(input, i) is .Some(e) { acc.email_hits = acc.email_hits + 1u64; hit_end = .Some(e) }
+        else if match_phone(input, i) is .Some(e) { acc.phone_hits = acc.phone_hits + 1u64; hit_end = .Some(e) }
+        if hit_end is .Some(end_idx) { acc.total = acc.total + 1u64; for k in 0..red.len() { out.push_byte(red.byte(k)) }; i = end_idx }
+        else { out.push_byte(input.byte(i)); i = i + 1u64 }
+    }
+    (out.to_str() catch { _ => red }, acc)
+}
+
+/// Redacts secrets and PII in `input`, returning both redacted text and counters.
+pub fn redact_text(input: str) -> RedactionResult {
+    let (text, counters) = redact_text_counted(input, RedactionCounters.zero())
+    RedactionResult { text, counters }
+}
+
+/// Returns a redacted copy of `req` paired with updated redaction counters.
+pub fn redact_request(req: bloodpool.model.ChatRequest, counters: RedactionCounters) -> (bloodpool.model.ChatRequest, RedactionCounters) {
+    let acc: RedactionCounters = counters
+    let msgs: Vec<bloodpool.model.Message> = Vec.new<bloodpool.model.Message>()
+    for m in req.messages { let (content, next) = redact_text_counted(m.content, acc); acc = next; msgs.push(bloodpool.model.Message { role: m.role, content, name: m.name.clone(), tool_call_id: m.tool_call_id.clone() }) }
+    let tools: Vec<bloodpool.model.ToolDefinition> = Vec.new<bloodpool.model.ToolDefinition>()
+    for t in req.tools { let (description, n1) = redact_text_counted(t.description, acc); let (parameters_json, n2) = redact_text_counted(t.parameters_json, n1); acc = n2; tools.push(bloodpool.model.ToolDefinition { name: t.name.clone(), description, parameters_json }) }
+    let sys: Option<str> = match req.system_prompt { .Some(p) => { let (sp, next) = redact_text_counted(p, acc); acc = next; .Some(sp) }, .None => .None }
+    (bloodpool.model.ChatRequest { request_id: req.request_id.clone(), model: req.model.clone(), messages: msgs, system_prompt: sys, tools, max_tokens: req.max_tokens, temperature: req.temperature, stream: req.stream, priority: req.priority, policy: req.policy, client_id: req.client_id.clone(), session_hint: req.session_hint.clone() }, acc)
+}

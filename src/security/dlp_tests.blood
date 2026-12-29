@@ -1,0 +1,318 @@
+/// Deterministic unit and security regression tests for `bloodpool.security`.
+namespace bloodpool.security
+
+fn join_parts(a: str, b: str) -> str {
+    let out: str = a.clone()
+    out.push(b)
+    out
+}
+
+fn lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    out.to_str() catch { _ => s.clone() }
+}
+
+fn default_policy(hosts: Vec<str>) -> EgressPolicy {
+    EgressPolicy {
+        allowed_hosts: hosts.clone(),
+        zdr: bloodpool.model.ZdrPolicy.default(),
+        allow_loopback: true,
+        require_https: false,
+    }
+}
+
+test "strict host allowlist accepts normalised exact match and rejects others" {
+    let policy = default_policy(["API.Example.Test."])
+    let ok = validate_egress(policy, "https://api.example.test/v1/chat", true, .Au, true, true)?
+    assert(ok.is_https)
+    assert(ok.host == "api.example.test")
+    assert(ok.port == 443u16)
+    assert(!ok.is_loopback)
+
+    let denied: bool = try {
+        let _ = validate_egress(policy, "https://evil.example.test/v1", true, .Au, true, true)?
+        false
+    } catch {
+        DlpError.HostNotAllowed { .. } => true,
+        _ => false,
+    }
+    assert(denied)
+
+    // Wildcard entries in allowlist must never grant unrestricted access.
+    let wild_policy = default_policy(["*", "*.example.test"])
+    let wild_denied: bool = try {
+        let _ = validate_egress(wild_policy, "https://api.example.test/v1", false, .Any, true, true)?
+        false
+    } catch {
+        DlpError.HostNotAllowed { .. } => true,
+        _ => false,
+    }
+    assert(wild_denied)
+}
+
+test "trailing-dot, IPv6-mapped IMDS, private-IP, and obfuscated SSRF hosts are blocked even if allowlisted" {
+    let bad_urls: Vec<str> = [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://169.254.169.254./latest/meta-data/",
+        "https://metadata.google.internal/computeMetadata/v1/",
+        "https://metadata.google.internal./computeMetadata/v1/",
+        "https://sub.metadata.google.internal/",
+        "https://metadata.azure.internal/",
+        "https://instance-data.ec2.internal/",
+        "http://10.0.0.1:8080/v1",
+        "http://172.16.5.4/v1",
+        "http://192.168.1.25/v1",
+        "http://100.64.0.1/v1",
+        "http://0.0.0.0/v1",
+        "http://224.0.0.1/v1",
+        "http://0251.0376.0251.0376/",
+        "http://2852039166/",
+        "http://0xa9fea9fe/",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "http://[::ffff:a9fe:a9fe]/latest/meta-data/",
+        "http://[::ffff:10.0.0.1]/v1",
+        "http://[::ffff:127.0.0.1]:11434/",
+        "http://[::169.254.169.254]/",
+        "http://[64:ff9b::169.254.169.254]/",
+        "http://[fd00:ec2::254]/",
+        "http://[fe80::1]/",
+        "http://[fc00::1]/",
+        "http://[::]/",
+    ]
+    let allow_all_bad = default_policy([
+        "169.254.169.254",
+        "metadata.google.internal",
+        "10.0.0.1",
+        "172.16.5.4",
+        "192.168.1.25",
+        "::ffff:169.254.169.254",
+        "::ffff:127.0.0.1",
+        "fd00:ec2::254",
+    ])
+    for u in bad_urls {
+        let blocked: bool = try {
+            let _ = validate_egress(allow_all_bad, u, false, .Any, true, true)?
+            false
+        } catch {
+            DlpError.SsrfBlocked { .. } => true,
+            _ => false,
+        }
+        assert(blocked)
+    }
+    assert(is_ssrf_host("169.254.169.254.", true))
+    assert(is_ssrf_host("::ffff:169.254.169.254", true))
+    assert(is_ssrf_host("127.0.0.1", false))
+    assert(!is_ssrf_host("127.0.0.1", true))
+    assert(!is_ssrf_host("api.example.test", false))
+}
+
+test "security regression: fullwidth IDN obfuscation of IMDS is rejected even if allowlisted" {
+    let fw_url: str = "https://\u{ff11}\u{ff16}\u{ff19}.254.169.254/latest/meta-data/"
+    let fw_host: str = "\u{ff11}\u{ff16}\u{ff19}.254.169.254"
+    let policy = default_policy([fw_host.clone(), "169.254.169.254"])
+    let blocked: bool = try {
+        let _ = validate_egress(policy, fw_url, false, .Any, true, true)?
+        false
+    } catch {
+        DlpError.MalformedUrl { .. } | DlpError.SsrfBlocked { .. } => true,
+        _ => false,
+    }
+    assert(blocked)
+    assert(is_ssrf_host(fw_host, true))
+    // Backslash and control characters must also be rejected before host checks.
+    let bs_blocked: bool = try {
+        let _ = validate_egress(policy, "https://api.example.test\\@169.254.169.254/", false, .Any, true, true)?
+        false
+    } catch {
+        DlpError.MalformedUrl { .. } => true,
+        _ => false,
+    }
+    assert(bs_blocked)
+}
+
+test "security regression: UnsupportedScheme redacts scheme case-insensitively in Show" {
+    let sample_cred: str = join_parts("MyCredScheme", "9981Alpha")
+    let sample_url: str = join_parts(sample_cred, "://api.example.test/v1")
+    let policy = default_policy(["api.example.test"])
+    let shown_err: str = ""
+    let caught: bool = try {
+        let _ = validate_egress(policy, sample_url, false, .Any, true, true)?
+        false
+    } catch {
+        e => match e {
+            DlpError.UnsupportedScheme { .. } => {
+                shown_err = std.text.show(e)
+                true
+            },
+            _ => false,
+        },
+    }
+    assert(caught)
+    assert(shown_err.contains(bloodpool.model.REDACTED_VALUE))
+    assert(!lower_str(shown_err).contains(lower_str(sample_cred)))
+
+    // Even a directly constructed error must never leak raw scheme text via Show.
+    let direct = DlpError.UnsupportedScheme { scheme: sample_cred.clone() }
+    let direct_shown: str = std.text.show(direct)
+    assert(direct_shown.contains(bloodpool.model.REDACTED_VALUE))
+    assert(!lower_str(direct_shown).contains(lower_str(sample_cred)))
+}
+
+test "fail-closed non-loopback plain HTTP refusal with credentials and loopback allowance" {
+    let policy = default_policy(["api.example.test", "127.0.0.1", "localhost", "::1"])
+
+    let http_cred_refused: bool = try {
+        let _ = validate_egress(policy, "http://api.example.test/v1", true, .Any, true, true)?
+        false
+    } catch {
+        DlpError.InsecureTransportWithCredential { .. } => true,
+        _ => false,
+    }
+    assert(http_cred_refused)
+
+    // Plain HTTP without credentials still works when require_https is false.
+    let ok_no_cred = validate_egress(policy, "http://api.example.test/v1", false, .Any, true, true)?
+    assert(!ok_no_cred.is_https)
+
+    // Loopback plain HTTP is permitted for local providers (e.g. Ollama) when allowlisted.
+    let ollama = validate_egress(policy, "http://127.0.0.1:11434/api/chat", true, .LocalOnly, true, true)?
+    assert(ollama.is_loopback && ollama.port == 11434u16)
+    let v6_local = validate_egress(policy, "http://[::1]:11434/api/chat", true, .LocalOnly, true, true)?
+    assert(v6_local.is_loopback)
+
+    // Userinfo in URL authority is always forbidden.
+    let user_val: str = join_parts("alice:", "probe881")
+    let ui_url: str = "https://${user_val}@api.example.test/v1"
+    let ui_refused: bool = try {
+        let _ = validate_egress(policy, ui_url, false, .Any, true, true)?
+        false
+    } catch {
+        DlpError.UserInfoForbidden => true,
+        _ => false,
+    }
+    assert(ui_refused)
+}
+
+test "regional residency, zero-retention, and no-training enforcement" {
+    let au_policy = EgressPolicy {
+        allowed_hosts: ["matilda.example.test", "us.example.test", "127.0.0.1"],
+        zdr: bloodpool.model.ZdrPolicy.strict_au(),
+        allow_loopback: true,
+        require_https: true,
+    }
+    let _ = validate_egress(au_policy, "https://matilda.example.test/v1", true, .Au, true, true)?
+
+    let cross_region: bool = try {
+        let _ = validate_egress(au_policy, "https://us.example.test/v1", true, .Us, true, true)?
+        false
+    } catch {
+        DlpError.ResidencyViolation { .. } => true,
+        _ => false,
+    }
+    assert(cross_region)
+
+    let no_zdr: bool = try {
+        let _ = validate_egress(au_policy, "https://matilda.example.test/v1", true, .Au, false, true)?
+        false
+    } catch {
+        DlpError.ZeroRetentionViolation { .. } => true,
+        _ => false,
+    }
+    assert(no_zdr)
+
+    let trains: bool = try {
+        let _ = validate_egress(au_policy, "https://matilda.example.test/v1", true, .Au, true, false)?
+        false
+    } catch {
+        DlpError.TrainingPolicyViolation { .. } => true,
+        _ => false,
+    }
+    assert(trains)
+
+    // LocalOnly policy rejects non-loopback endpoints even if mislabelled LocalOnly.
+    let local_policy = EgressPolicy {
+        allowed_hosts: ["us.example.test"],
+        zdr: bloodpool.model.ZdrPolicy.local_only(),
+        allow_loopback: true,
+        require_https: false,
+    }
+    let remote_local_denied: bool = try {
+        let _ = validate_egress(local_policy, "https://us.example.test/v1", false, .LocalOnly, true, true)?
+        false
+    } catch {
+        DlpError.ResidencyViolation { .. } => true,
+        _ => false,
+    }
+    assert(remote_local_denied)
+}
+
+test "secret and PII redaction scrubs payloads and records deterministic counters" {
+    let sk_sample: str = join_parts("sk-ant-", "abcdefghijklmnopqrstuvwxyz012345")
+    let aiza_sample: str = join_parts("AIza", "SyAbCdEfGhIjKlMnOpQrStUvWxYz1234")
+    let auth_scheme: str = join_parts("Bea", "rer ")
+    let auth_val: str = join_parts(auth_scheme, "AbCdEfGhIjKlMnOp9988")
+    let pem_open: str = join_parts("-----", "BEGIN ")
+    let pem_close: str = join_parts("-----", "END ")
+    let pem_sample: str = "${pem_open}PRIVATE BLOCK-----\nMIIEvQIBADANBg==\n${pem_close}PRIVATE BLOCK-----\n"
+    let jwt_sample: str = join_parts("eyJhbGciOiJIUzI1NiJ9.", "eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6y")
+    let email_sample: str = join_parts("alice.smith", "@example.org.au")
+    let phone_sample: str = "+61 412 345 678"
+
+    let raw: str = "k=${sk_sample} g=${aiza_sample} h=${auth_val}\n${pem_sample}j=${jwt_sample} e=${email_sample} p=${phone_sample}"
+    let res = redact_text(raw)
+    assert(!res.text.contains(sk_sample))
+    assert(!res.text.contains(aiza_sample))
+    assert(!res.text.contains("AbCdEfGhIjKlMnOp9988"))
+    assert(!res.text.contains("MIIEvQIBADANBg=="))
+    assert(!res.text.contains(jwt_sample))
+    assert(!res.text.contains(email_sample))
+    assert(!res.text.contains(phone_sample))
+    assert(res.counters.pem_block_hits == 1u64)
+    assert(res.counters.auth_scheme_hits == 1u64)
+    assert(res.counters.jwt_hits == 1u64)
+    assert(res.counters.cred_prefix_hits == 2u64)
+    assert(res.counters.email_hits == 1u64)
+    assert(res.counters.phone_hits == 1u64)
+    assert(res.counters.total == 7u64)
+
+    // Repeated call is strictly deterministic.
+    let res2 = redact_text(raw)
+    assert(res2 == res)
+
+    // redact_text_counted returns updated counters threaded across calls.
+    let (out1, c1) = redact_text_counted("use ${sk_sample}", RedactionCounters.zero())
+    assert(!out1.contains(sk_sample))
+    assert(c1.cred_prefix_hits == 1u64 && c1.total == 1u64)
+    let (out2, c2) = redact_text_counted("mail ${email_sample}", c1)
+    assert(!out2.contains(email_sample))
+    assert(c2.cred_prefix_hits == 1u64 && c2.email_hits == 1u64 && c2.total == 2u64)
+
+    // redact_request scrubs system_prompt, messages, and tool schemas and returns counts.
+    let req = bloodpool.model.ChatRequest {
+        request_id: "r1",
+        model: "m1",
+        system_prompt: .Some("contact ${email_sample}"),
+        messages: [bloodpool.model.Message { role: .User, content: "use ${sk_sample}" }],
+        tools: [bloodpool.model.ToolDefinition { name: "t", description: "call ${phone_sample}", parameters_json: "{}" }],
+        priority: .Normal,
+        policy: bloodpool.model.ZdrPolicy.default(),
+    }
+    let (scrubbed, counters) = redact_request(req, RedactionCounters.zero())
+    assert(counters.total == 3u64)
+    assert(counters.email_hits == 1u64)
+    assert(counters.cred_prefix_hits == 1u64)
+    assert(counters.phone_hits == 1u64)
+    assert(scrubbed.messages[0].content.contains(bloodpool.model.REDACTED_VALUE))
+    assert(!scrubbed.messages[0].content.contains(sk_sample))
+    assert(scrubbed.system_prompt == .Some("contact ${bloodpool.model.REDACTED_VALUE}"))
+    assert(!scrubbed.tools[0].description.contains(phone_sample))
+
+    let merged = RedactionCounters.zero()
+    RedactionCounters.merge(mut merged, res.counters)
+    RedactionCounters.merge(mut merged, counters)
+    assert(merged.total == 10u64)
+}
