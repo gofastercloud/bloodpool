@@ -1,7 +1,313 @@
-/// Bootstrap smoke tests for BloodPool.
+/// Deterministic unit tests for `bloodpool` CLI entrypoint and runtime composition.
+/// Zero wall-clock sleeps, zero `pub` items, and synthetic neutral test fixtures.
 namespace bloodpool
 
-test "bloodpool version banner is non-empty" {
+struct FakeAcpSt {
+    calls: u64,
+    killed: u64,
+    init_done: bool,
+}
+
+fn drop_acp(move s: std.sync.Shared<std.sync.Mutex<FakeAcpSt>>) {
+    std.sync.Shared.release_mutex<FakeAcpSt>(move s)
+}
+
+layer FakeAcpTransport(move sh: std.sync.Shared<std.sync.Mutex<FakeAcpSt>>): providers.AcpTransport {
+    defer drop_acp(move sh)
+    fn spawn(_cfg: providers.AcpConfig) -> providers.AcpHandle fails { providers.AcpError } {
+        providers.AcpHandle { slot_id: 1u64, pid: 1001u32, pgid: 1001u32, own_group: true }
+    }
+    fn try_wait_exit(_h: providers.AcpHandle) -> Option<i32> fails { providers.AcpError } { .None }
+    fn write_frame(_h: providers.AcpHandle, _bytes: [u8]) fails { providers.AcpError } {
+        sh.with_mutex { mut st => st.calls = st.calls + 1u64 }
+    }
+    fn read_frame(_h: providers.AcpHandle, _timeout_ns: u64, _max_bytes: u64) -> Option<str> fails { providers.AcpError } {
+        sh.with_mutex { mut st =>
+            if !st.init_done {
+                st.init_done = true
+                return .Some("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}")
+            }
+            if st.calls == 2u64 {
+                return .Some("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s-acp-1\"}}")
+            }
+            .Some("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"text\":\"acp-ok\"}}")
+        }
+    }
+    fn kill_group(_h: providers.AcpHandle) {
+        sh.with_mutex { mut st => st.killed = st.killed + 1u64 }
+    }
+}
+
+fn sample_http_cfg(host: str, endpoint: str) -> model.GatewayConfig {
+    let primary = model.ProviderProfile {
+        name: "prim",
+        kind: .OpenAiCompat,
+        endpoint: endpoint.clone(),
+        command: "",
+        args: Vec.new<str>(),
+        model: "m-prim",
+        cred_env: .None,
+        headers: Map.new<str, str>(),
+        residency: .Au,
+        zero_retention: true,
+        no_training: true,
+        priority: 0u64,
+        fallbacks: ["fb"],
+        enabled: true,
+        rate_limit: model.RateLimitConfig { rpm: 60u64, tpm: 100_000u64, max_concurrency: 4u64 },
+        timeouts: model.TimeoutConfig { connect_ms: 2_000u64, first_token_ms: 5_000u64, request_ms: 15_000u64 },
+    }
+    let fb = model.ProviderProfile {
+        name: "fb",
+        kind: .OpenAiCompat,
+        endpoint: endpoint.clone(),
+        command: "",
+        args: Vec.new<str>(),
+        model: "m-fb",
+        cred_env: .None,
+        headers: Map.new<str, str>(),
+        residency: .Au,
+        zero_retention: true,
+        no_training: true,
+        priority: 1u64,
+        fallbacks: Vec.new<str>(),
+        enabled: true,
+        rate_limit: model.RateLimitConfig { rpm: 60u64, tpm: 100_000u64, max_concurrency: 4u64 },
+        timeouts: model.TimeoutConfig { connect_ms: 2_000u64, first_token_ms: 5_000u64, request_ms: 15_000u64 },
+    }
+    model.GatewayConfig {
+        socket_path: "/run/user/1000/bloodpool/gw.sock",
+        telltale_uds: .None,
+        telltale_enabled: true,
+        default_policy: model.ZdrPolicy.strict_au(),
+        allowed_hosts: [host.clone()],
+        max_body_bytes: 1_048_576u64,
+        max_pool_sessions: 8u64,
+        providers: [primary, fb],
+    }
+}
+
+fn sample_req(id: str, mdl: str, text: str) -> model.ChatRequest {
+    model.ChatRequest {
+        request_id: id.clone(),
+        model: mdl.clone(),
+        messages: [model.Message { role: .User, content: text.clone() }],
+        tools: Vec.new<model.ToolDefinition>(),
+        policy: model.ZdrPolicy.strict_au(),
+    }
+}
+
+fn json_route(path: str, status: u16, body: str) -> http.StubRoute {
+    let hdrs = http.ClientHeaders.new()
+    hdrs.set("content-type", "application/json") catch { _ => () }
+    http.StubRoute.ok(http.Method.Post, http.StubMatch.Exact { path: path.clone() }, status, hdrs, std.bytes.of_str(body))
+}
+
+fn openai_body(resp_id: str, text: str) -> str {
+    "{\"id\":\"${resp_id}\",\"model\":\"m-prim\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"${text}\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":6,\"completion_tokens\":3,\"prompt_tokens_details\":{\"cached_tokens\":2}}}"
+}
+
+test "version banner and usage text advertise all CLI commands and telltale flags" {
     let b = version_banner()
-    assert(b.len() > 0 && b.contains("bloodpool"))
+    assert(b.len() > 0u64 && b.contains("bloodpool"))
+    let u = usage_text()
+    assert(u.contains("serve"))
+    assert(u.contains("status"))
+    assert(u.contains("health"))
+    assert(u.contains("doctor"))
+    assert(u.contains("mcp"))
+    assert(u.contains("chat"))
+    assert(u.contains("--telltale-uds"))
+    assert(u.contains("--no-telltale"))
+}
+
+test "parse_cli_args handles all subcommands, flags, and error cases" {
+    let o1 = parse_cli_args(["serve", "--config", "/etc/bp.yaml", "--socket=/tmp/bp.sock", "--telltale-uds", "/tmp/tt.sock", "--max-requests", "5"])?
+    assert(o1.command == "serve")
+    assert(o1.config_path == .Some("/etc/bp.yaml"))
+    assert(o1.socket_path == .Some("/tmp/bp.sock"))
+    assert(o1.telltale_uds == .Some("/tmp/tt.sock"))
+    assert(!o1.no_telltale)
+    assert(o1.max_requests == 5u64)
+
+    let o2 = parse_cli_args(["doctor", "--no-telltale", "--telltale-uds=/tmp/ignored.sock"])?
+    assert(o2.command == "doctor")
+    assert(o2.no_telltale)
+
+    let o3 = parse_cli_args(["chat", "--model=m1", "--provider", "prim", "--system", "concise", "--max-tokens", "64", "hello world"])?
+    assert(o3.command == "chat")
+    assert(o3.model == .Some("m1"))
+    assert(o3.provider == .Some("prim"))
+    assert(o3.system == .Some("concise"))
+    assert(o3.max_tokens == .Some(64u64))
+    assert(o3.prompt == .Some("hello world"))
+
+    for cmd in ["status", "health", "mcp", "help", "version"] {
+        let parsed = parse_cli_args([cmd.clone()])?
+        assert(parsed.command == cmd)
+    }
+
+    assert(parse_cli_args(["--help"])?.command == "help")
+    assert(parse_cli_args(["-V"])?.command == "version")
+    assert(try { let _ = parse_cli_args(["bogus"])?; false } catch { _ => true })
+    assert(try { let _ = parse_cli_args(["serve", "--unknown"])?; false } catch { _ => true })
+    assert(try { let _ = parse_cli_args(["chat", "--max-tokens", "0"])?; false } catch { _ => true })
+    assert(try { let _ = parse_cli_args(["serve", "--telltale-uds"])?; false } catch { _ => true })
+}
+
+test "socket and config path resolution follows documented precedence" {
+    assert(resolve_socket_path(.Some("/cli.sock"), .Some("/env.sock"), "/cfg.sock", .Some("/run/u")) == "/cli.sock")
+    assert(resolve_socket_path(.None, .Some("/env.sock"), "/cfg.sock", .Some("/run/u")) == "/env.sock")
+    assert(resolve_socket_path(.None, .None, "/cfg.sock", .Some("/run/u")) == "/cfg.sock")
+    assert(resolve_socket_path(.None, .None, "", .Some("/run/u")) == "/run/u/bloodpool/bloodpool.sock")
+    assert(resolve_config_path(.Some("/cli.yaml"), .Some("/env.yaml"), .Some("/home/u")) == .Some("/cli.yaml"))
+    assert(resolve_config_path(.None, .Some("/env.yaml"), .Some("/home/u")) == .Some("/env.yaml"))
+    assert(resolve_config_path(.None, .None, .Some("/home/u")) == .Some("/home/u/.config/bloodpool/config.yaml"))
+    assert(resolve_config_path(.None, .None, .None).is_none())
+}
+
+test "CTO regression: provider_response_id dedup persists across requests in PoolRuntime" {
+    let cfg = sample_http_cfg("api.example.test", "https://api.example.test")
+    let rt = build_runtime(cfg)?
+    let acp_sh = std.sync.Shared.new_mutex<FakeAcpSt>(FakeAcpSt { calls: 0u64, killed: 0u64, init_done: false })
+    defer drop_acp(move acp_sh)
+    let stub1 = http.ClientStubConfig.empty()
+        .with_route(json_route("/v1/chat/completions", 200u16, openai_body("resp-dup-01", "first")))
+    let stub2 = http.ClientStubConfig.empty()
+        .with_route(json_route("/v1/chat/completions", 200u16, openai_body("resp-dup-01", "second")))
+    let stub3 = http.ClientStubConfig.empty()
+        .with_route(json_route("/v1/chat/completions", 200u16, openai_body("resp-new-02", "third")))
+
+    let dup1: bool = provide { std.sys.SystemEnv, FakeAcpTransport(move acp_sh.share()), http.Client.Stub(stub1) } {
+        let (_, d) = dispatch_chat_with_runtime(mut rt, sample_req("r1", "m-prim", "one"), .Some("prim"), 1_000u64)?
+        d
+    }
+    let dup2: bool = provide { std.sys.SystemEnv, FakeAcpTransport(move acp_sh.share()), http.Client.Stub(stub2) } {
+        let (_, d) = dispatch_chat_with_runtime(mut rt, sample_req("r2", "m-prim", "two"), .Some("prim"), 2_000u64)?
+        d
+    }
+    let dup3: bool = provide { std.sys.SystemEnv, FakeAcpTransport(move acp_sh.share()), http.Client.Stub(stub3) } {
+        let (_, d) = dispatch_chat_with_runtime(mut rt, sample_req("r3", "m-prim", "three"), .Some("prim"), 3_000u64)?
+        d
+    }
+
+    assert(!dup1)
+    assert(dup2)
+    assert(!dup3)
+    assert(rt.dedup.len() == 2u64)
+    assert(rt.dedup.duplicates() == 1u64)
+    assert(rt.duplicate_ids == 1u64)
+    assert(rt.requests_total == 3u64)
+    let status = runtime_status_json(mut rt, 4_000u64)
+    assert(status.contains("\"duplicate_ids\":1"))
+    assert(status.contains("\"dedup_seen\":2"))
+}
+
+test "runtime failover routes to fallback after primary 429 trips breaker" {
+    let cfg = sample_http_cfg("api.example.test", "https://api.example.test")
+    let rt = build_runtime(cfg)?
+    let acp_sh = std.sync.Shared.new_mutex<FakeAcpSt>(FakeAcpSt { calls: 0u64, killed: 0u64, init_done: false })
+    defer drop_acp(move acp_sh)
+    let fail_stub = http.ClientStubConfig.empty()
+        .with_route(json_route("/v1/chat/completions", 429u16, "{\"error\":\"rate limited\"}"))
+    let ok_stub = http.ClientStubConfig.empty()
+        .with_route(json_route("/v1/chat/completions", 200u16, openai_body("resp-fb-1", "from fallback")))
+
+    for attempt in 0u64..3u64 {
+        let failed_prim: bool = provide { std.sys.SystemEnv, FakeAcpTransport(move acp_sh.share()), http.Client.Stub(fail_stub.clone()) } {
+            try {
+                let _ = dispatch_chat_with_runtime(mut rt, sample_req("rf-${attempt}", "m-prim", "hit"), .Some("prim"), 1_000u64 + attempt)?
+                false
+            } catch {
+                e => e.status == 429u16,
+            }
+        }
+        assert(failed_prim)
+    }
+
+    let (exec, _) = provide { std.sys.SystemEnv, FakeAcpTransport(move acp_sh.share()), http.Client.Stub(ok_stub) } {
+        dispatch_chat_with_runtime(mut rt, sample_req("rf-ok", "m-prim", "retry"), .Some("prim"), 2_000u64)?
+    }
+
+    assert(exec.failover_count == 1u64)
+    assert(exec.response.provider == "fb")
+    assert(rt.router.total_failovers() == 1u64)
+}
+
+test "runtime status, health, and drain preserve underlying probe health" {
+    let cfg = sample_http_cfg("api.example.test", "https://api.example.test")
+    let rt = build_runtime(cfg)?
+    let (ok0, h0) = runtime_health_json(rt)
+    assert(ok0 && h0.contains("\"status\":\"ok\""))
+
+    let drained = runtime_set_draining(mut rt, "prim", true, "maintenance")?
+    assert(drained.draining && drained.current_health == "HealthState.Draining")
+    let _ = rt.pool.record_probe("prim", false, 0u64, 1_000u64)?
+    let _ = rt.pool.record_probe("prim", false, 0u64, 2_000u64)?
+    let _ = rt.pool.record_probe("prim", false, 0u64, 3_000u64)?
+    let restored = runtime_set_draining(mut rt, "prim", false, "done")?
+    assert(!restored.draining && restored.current_health == "HealthState.Unhealthy")
+
+    let st = runtime_status_json(mut rt, 4_000u64)
+    assert(st.contains("\"providers\":["))
+    assert(try { let _ = runtime_set_draining(mut rt, "missing", true, "x")?; false } catch { _ => true })
+}
+
+test "runtime dispatches acp_stdio provider and shuts down isolated group" {
+    let acp_prof = model.ProviderProfile {
+        name: "acp-worker",
+        kind: .AcpStdio,
+        endpoint: "",
+        command: "/usr/bin/env",
+        args: ["true"],
+        model: "acp-v1",
+        cred_env: .None,
+        headers: Map.new<str, str>(),
+        residency: .LocalOnly,
+        zero_retention: true,
+        no_training: true,
+        priority: 0u64,
+        fallbacks: Vec.new<str>(),
+        enabled: true,
+        rate_limit: model.RateLimitConfig { rpm: 60u64, tpm: 100_000u64, max_concurrency: 2u64 },
+        timeouts: model.TimeoutConfig { connect_ms: 2_000u64, first_token_ms: 5_000u64, request_ms: 15_000u64 },
+    }
+    let cfg = model.GatewayConfig {
+        socket_path: "/run/user/1000/bloodpool/gw.sock",
+        default_policy: model.ZdrPolicy.local_only(),
+        allowed_hosts: Vec.new<str>(),
+        max_body_bytes: 1_048_576u64,
+        max_pool_sessions: 4u64,
+        providers: [acp_prof],
+    }
+    let rt = build_runtime(cfg)?
+    let acp_sh = std.sync.Shared.new_mutex<FakeAcpSt>(FakeAcpSt { calls: 0u64, killed: 0u64, init_done: false })
+    defer drop_acp(move acp_sh)
+    let req = model.ChatRequest {
+        request_id: "acp-1",
+        model: "acp-v1",
+        messages: [model.Message { role: .User, content: "ping" }],
+        tools: Vec.new<model.ToolDefinition>(),
+        policy: model.ZdrPolicy.local_only(),
+    }
+    let (exec, _) = provide { std.sys.SystemEnv, FakeAcpTransport(move acp_sh.share()), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        dispatch_chat_with_runtime(mut rt, req, .Some("acp-worker"), 5_000u64)?
+    }
+    let killed = acp_sh.with_mutex { st => st.killed }
+    assert(exec.response.provider == "acp-worker")
+    assert(exec.response.provider_kind == .AcpStdio)
+    assert(exec.response.content.contains("acp-ok"))
+    assert(killed == 1u64)
+}
+
+test "doctor_check_config accepts valid config and flags unallowlisted egress and bad socket" {
+    let good = sample_http_cfg("api.example.test", "https://api.example.test")
+    let (ok_good, rep_good, ok_bad, rep_bad) = provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let (g1, r1) = doctor_check_config(good, "/nonexistent-bp-dir/bp.sock", telemetry.TelltaleConfig.disabled())
+        let bad = sample_http_cfg("other.example.test", "https://api.example.test")
+        let (g2, r2) = doctor_check_config(bad, "relative.sock", telemetry.TelltaleConfig.disabled())
+        (g1, r1, g2, r2)
+    }
+    assert(ok_good && rep_good.contains("\"ok\":true"))
+    assert(!ok_bad && rep_bad.contains("egress denied") && rep_bad.contains("invalid socket path"))
 }
