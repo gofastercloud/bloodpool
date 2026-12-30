@@ -222,18 +222,31 @@ priv fn check_prefix_hit(mut p: SessionPool, provider: str, prefix_hash: Option<
     hit
 }
 
+priv fn record_prefix_hit(
+    mut p: SessionPool,
+    provider: str,
+    prefix_hash: Option<str>,
+    resolved_hit: Option<bool>,
+    now_ns: u64,
+) -> bool {
+    if resolved_hit is .Some(hit) {
+        if hit { p.total_prefix_hits = p.total_prefix_hits + 1u64 } else { p.total_prefix_misses = p.total_prefix_misses + 1u64 }
+        return hit
+    }
+    check_prefix_hit(mut p, provider, prefix_hash, now_ns)
+}
+
 priv fn pin_session_prefix(mut p: SessionPool, provider: str, session_id: str, prefix_hash: Option<str>, now_ns: u64) {
     let .Some(ph) = prefix_hash else { return }
     if ph.trim().is_empty() { return }
     let _ = p.prefix_cache.pin(ph, provider, session_id, now_ns) catch { _ => .None }
 }
 
-/// Acquires a warm or freshly created session lease for `provider` at monotonic time `now_ns`.
-/// Enforces drain state, probe health, per-provider concurrency cap, and `pkg/pool` bounds.
-pub fn SessionPool.acquire(
+priv fn acquire_inner(
     mut p: SessionPool,
     provider: str,
     prefix_hash: Option<str>,
+    resolved_prefix_hit: Option<bool>,
     now_ns: u64,
 ) -> SessionLease fails { SessionPoolError } {
     let st: ProviderState = get_provider_state(p, provider)?
@@ -258,7 +271,7 @@ pub fn SessionPool.acquire(
             st.warm_hits = st.warm_hits + 1u64
             p.total_warm_hits = p.total_warm_hits + 1u64
             p.providers.insert(provider.clone(), st)
-            let ph_hit: bool = check_prefix_hit(mut p, provider, prefix_hash, now_ns)
+            let ph_hit: bool = record_prefix_hit(mut p, provider, prefix_hash, resolved_prefix_hit, now_ns)
             let updated = WarmSession {
                 session_id: value.session_id, provider: value.provider,
                 pinned_prefix_hash: if prefix_hash.is_some() { prefix_hash.clone() } else { value.pinned_prefix_hash },
@@ -274,7 +287,7 @@ pub fn SessionPool.acquire(
             let seq: u64 = p.next_session_seq
             p.next_session_seq = seq + 1u64
             let session_id: str = "sess-${provider}-${seq}"
-            let ph_hit: bool = check_prefix_hit(mut p, provider, prefix_hash, now_ns)
+            let ph_hit: bool = record_prefix_hit(mut p, provider, prefix_hash, resolved_prefix_hit, now_ns)
             pin_session_prefix(mut p, provider, session_id, prefix_hash, now_ns)
             let fresh = WarmSession {
                 session_id, provider: provider.clone(), pinned_prefix_hash: prefix_hash.clone(),
@@ -285,6 +298,17 @@ pub fn SessionPool.acquire(
     }
 }
 
+/// Acquires a warm or freshly created session lease for `provider` at monotonic time `now_ns`.
+/// Enforces drain state, probe health, per-provider concurrency cap, and `pkg/pool` bounds.
+pub fn SessionPool.acquire(
+    mut p: SessionPool,
+    provider: str,
+    prefix_hash: Option<str>,
+    now_ns: u64,
+) -> SessionLease fails { SessionPoolError } {
+    acquire_inner(mut p, provider, prefix_hash, .None, now_ns)?
+}
+
 priv fn can_accept_affinity(p: SessionPool, provider: str) -> bool {
     let .Some(st) = p.providers.get_view(provider) else { return false }
     !st.draining && st.base_health != .Unhealthy && p.inner.key_in_use(provider) < st.max_concurrency
@@ -292,6 +316,9 @@ priv fn can_accept_affinity(p: SessionPool, provider: str) -> bool {
 
 /// Computes the canonical prefix SHA-256 hash for `req`, prefers the pinned warm provider when
 /// healthy and under its concurrency cap, and otherwise acquires from `preferred_provider`.
+/// Performs a single prefix-cache lookup so cache hit/miss counters are never double-counted.
+/// Callers enforcing ZDR, residency, breaker, or pacer policy must route first and call
+/// [[SessionPool.acquire]] directly with the authorised decision provider.
 pub fn SessionPool.acquire_for_request(
     mut p: SessionPool,
     req: bloodpool.model.ChatRequest,
@@ -300,10 +327,18 @@ pub fn SessionPool.acquire_for_request(
 ) -> SessionLease fails { SessionPoolError } {
     let prefix_hash: str = sha256_request_prefix(req)
     let target: str = preferred_provider.clone()
-    if p.prefix_cache.lookup(prefix_hash, now_ns) is .Some(pin) && can_accept_affinity(p, pin.provider) {
-        target = pin.provider
+    let pinned_hit: bool = match p.prefix_cache.lookup(prefix_hash, now_ns) {
+        .Some(pin) => {
+            if can_accept_affinity(p, pin.provider) {
+                target = pin.provider
+                true
+            } else {
+                false
+            }
+        },
+        .None => false,
     }
-    p.acquire(target, .Some(prefix_hash), now_ns)?
+    acquire_inner(mut p, target, .Some(prefix_hash), .Some(pinned_hit), now_ns)?
 }
 
 /// Consumes `lease` and returns its session to the warm pool if `healthy`, or discards it.

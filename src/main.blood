@@ -298,7 +298,8 @@ fn dispatch_chat_with_runtime(mut rt: PoolRuntime, req: model.ChatRequest, prefe
     }
     let decision = rt.router.route(primary, req, est_tokens(req), now_ns) catch { e => { rt.failures_total = rt.failures_total + 1u64; fail server.GatewayBackendError { status: 503u16, code: "route_unavailable", message: std.text.show(e) } } }
     let .Some(prof) = find_profile(rt.cfg, decision.provider) else { rt.failures_total = rt.failures_total + 1u64; fail server.GatewayBackendError { status: 500u16, code: "provider_missing", message: "routed provider missing from config" } }
-    let lease = rt.pool.acquire_for_request(req, prof.name, now_ns) catch { e => { rt.failures_total = rt.failures_total + 1u64; fail server.GatewayBackendError { status: 503u16, code: "pool_unavailable", message: std.text.show(e) } } }
+    // Acquire strictly for the router's authorised provider so prefix affinity cannot bypass ZDR/residency/breaker/pacer checks.
+    let lease = rt.pool.acquire(prof.name, .Some(pool.sha256_request_prefix(req)), now_ns) catch { e => { rt.failures_total = rt.failures_total + 1u64; fail server.GatewayBackendError { status: 503u16, code: "pool_unavailable", message: std.text.show(e) } } }
     let was_warm: bool = pool.SessionLease.is_warm(lease); let fc: u64 = if decision.is_fallback { 1u64 } else { 0u64 }
     if prof.kind == .AcpStdio {
         match try { dispatch_acp_provider(prof, req, now_ns)? } {

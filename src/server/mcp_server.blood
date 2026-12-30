@@ -226,13 +226,21 @@ priv fn handle_health(move s: McpServer, call: mcp.Tool.Call) -> McpServer needs
 priv fn resolve_route_policy(base: bloodpool.model.ZdrPolicy, args: McpRouteArgs) -> Result<bloodpool.model.ZdrPolicy, str> {
     let residency = match args.residency {
         .Some(raw) => match bloodpool.model.DataResidency.from_str(raw) {
-            .Some(r) => r,
+            .Some(r) => {
+                if !bloodpool.model.DataResidency.allows(base.residency, r) {
+                    return .Err("cannot weaken residency policy from '${bloodpool.model.DataResidency.as_str(base.residency)}' to '${bloodpool.model.DataResidency.as_str(r)}'")
+                }
+                r
+            },
             .None => return .Err("invalid residency value: '${raw}'"),
         },
         .None => base.residency,
     }
+    if base.require_zero_retention && args.require_zero_retention is .Some(false) {
+        return .Err("cannot weaken require_zero_retention policy")
+    }
     .Ok(bloodpool.model.ZdrPolicy {
-        require_zero_retention: args.require_zero_retention ?? base.require_zero_retention,
+        require_zero_retention: base.require_zero_retention || (args.require_zero_retention ?? false),
         residency,
         allow_training: base.allow_training,
         allow_fallback_cross_region: base.allow_fallback_cross_region,
