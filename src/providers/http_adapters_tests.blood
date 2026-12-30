@@ -260,6 +260,13 @@ test "provider_response_id dedup detects duplicates and bounds memory" {
     assert(!dedup.contains("resp-1"))
     assert(dedup.contains("resp-2"))
     assert(dedup.contains("resp-3"))
+    assert(dedup.check_and_record("resp-4"))
+    assert(dedup.check_and_record("resp-5"))
+    assert(dedup.len() == 2u64)
+    assert(!dedup.contains("resp-2") && !dedup.contains("resp-3"))
+    assert(dedup.contains("resp-4") && dedup.contains("resp-5"))
+    assert(!dedup.check_and_record("resp-4"))
+    assert(dedup.duplicates() == 2u64)
 
     let cfg = HttpAdapterConfig.from_profile(sample_profile("oai", .OpenAiCompat, "https://oai.example.test"))?
     let json_reply: str = "{\"id\":\"dup_id_1\",\"model\":\"m\",\"choices\":[{\"message\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":3}}}"
@@ -358,4 +365,21 @@ test "non-streaming JSON parses all providers and redacts error bodies on HTTP 4
         }
     }
     assert(err_ok)
+}
+
+test "execute_chat_borrowed dispatches with borrowed credential view without cloning" {
+    let cfg = HttpAdapterConfig.from_profile(sample_profile("oai-borrow", .OpenAiCompat, "https://oai.example.test"))?
+    let json_reply: str = "{\"id\":\"borrow_1\",\"model\":\"m\",\"choices\":[{\"message\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}"
+    let stub = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Post, http.StubMatch.Exact { path: "/v1/chat/completions" }, 200u16, json_reply))
+    let probe_val: str = synth_val("borrowprobe", "7733kappa")
+    let cred = bloodpool.model.SecretCredential.from_str("oai-borrow", probe_val)
+    defer bloodpool.model.SecretCredential.wipe(move cred)
+    let dedup = ResponseIdDedup.new(4u64)
+    let out = provide { http.Client.Stub(stub) } {
+        execute_chat_borrowed(cfg, sample_req("rb-1", "m", false), .Some(cred), allow_policy("oai.example.test", .Au), mut dedup)?
+    }
+    assert(out.response.provider_response_id == "borrow_1")
+    assert(!out.duplicate_response_id)
+    assert(dedup.len() == 1u64)
 }

@@ -6,6 +6,8 @@ struct FakeAcpSt {
     calls: u64,
     killed: u64,
     init_done: bool,
+    session_done: bool,
+    last_raw: str = "",
 }
 
 fn empty_cred_cache() -> CredCache {
@@ -22,8 +24,9 @@ layer FakeAcpTransport(move sh: std.sync.Shared<std.sync.Mutex<FakeAcpSt>>): pro
         providers.AcpHandle { slot_id: 1u64, pid: 1001u32, pgid: 1001u32, own_group: true }
     }
     fn try_wait_exit(_h: providers.AcpHandle) -> Option<i32> fails { providers.AcpError } { .None }
-    fn write_frame(_h: providers.AcpHandle, _bytes: [u8]) fails { providers.AcpError } {
-        sh.with_mutex { mut st => st.calls = st.calls + 1u64 }
+    fn write_frame(_h: providers.AcpHandle, bytes: [u8]) fails { providers.AcpError } {
+        let txt = std.text.from_utf8_slice(bytes) catch { _ => "" }
+        sh.with_mutex { mut st => st.calls = st.calls + 1u64; st.last_raw = txt }
     }
     fn read_frame(_h: providers.AcpHandle, _timeout_ns: u64, _max_bytes: u64) -> Option<str> fails { providers.AcpError } {
         sh.with_mutex { mut st =>
@@ -31,10 +34,14 @@ layer FakeAcpTransport(move sh: std.sync.Shared<std.sync.Mutex<FakeAcpSt>>): pro
                 st.init_done = true
                 return .Some("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}")
             }
-            if st.calls == 2u64 {
-                return .Some("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s-acp-1\"}}")
+            if st.last_raw.contains("\"method\":\"session/new\"") && !st.session_done {
+                st.session_done = true
+                return .Some("{\"jsonrpc\":\"2.0\",\"id\":${st.calls},\"result\":{\"sessionId\":\"s-acp-1\"}}")
             }
-            .Some("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"text\":\"acp-ok\"}}")
+            if st.last_raw.contains("\"method\":\"ping\"") {
+                return .Some("{\"jsonrpc\":\"2.0\",\"id\":${st.calls},\"result\":{\"pong\":true}}")
+            }
+            .Some("{\"jsonrpc\":\"2.0\",\"id\":${st.calls},\"result\":{\"text\":\"acp-ok\"}}")
         }
     }
     fn kill_group(_h: providers.AcpHandle) {
@@ -173,9 +180,9 @@ test "socket and config path resolution follows documented precedence" {
 test "CTO regression: provider_response_id dedup persists across requests in PoolRuntime" {
     let cfg = sample_http_cfg("api.example.test", "https://api.example.test")
     let rt = build_runtime(cfg, empty_cred_cache())?
-    defer wipe_runtime(move rt)
-    let acp_sh = std.sync.Shared.new_mutex<FakeAcpSt>(FakeAcpSt { calls: 0u64, killed: 0u64, init_done: false })
+    let acp_sh = std.sync.Shared.new_mutex<FakeAcpSt>(FakeAcpSt { calls: 0u64, killed: 0u64, init_done: false, session_done: false })
     defer drop_acp(move acp_sh)
+    defer { provide { FakeAcpTransport(move acp_sh.share()) } { wipe_runtime(move rt) } }
     let stub1 = http.ClientStubConfig.empty()
         .with_route(json_route("/v1/chat/completions", 200u16, openai_body("resp-dup-01", "first")))
     let stub2 = http.ClientStubConfig.empty()
@@ -211,9 +218,9 @@ test "CTO regression: provider_response_id dedup persists across requests in Poo
 test "runtime failover routes to fallback after primary 429 trips breaker" {
     let cfg = sample_http_cfg("api.example.test", "https://api.example.test")
     let rt = build_runtime(cfg, empty_cred_cache())?
-    defer wipe_runtime(move rt)
-    let acp_sh = std.sync.Shared.new_mutex<FakeAcpSt>(FakeAcpSt { calls: 0u64, killed: 0u64, init_done: false })
+    let acp_sh = std.sync.Shared.new_mutex<FakeAcpSt>(FakeAcpSt { calls: 0u64, killed: 0u64, init_done: false, session_done: false })
     defer drop_acp(move acp_sh)
+    defer { provide { FakeAcpTransport(move acp_sh.share()) } { wipe_runtime(move rt) } }
     let fail_stub = http.ClientStubConfig.empty()
         .with_route(json_route("/v1/chat/completions", 429u16, "{\"error\":\"rate limited\"}"))
     let ok_stub = http.ClientStubConfig.empty()
@@ -243,7 +250,9 @@ test "runtime failover routes to fallback after primary 429 trips breaker" {
 test "runtime status, health, and drain preserve underlying probe health" {
     let cfg = sample_http_cfg("api.example.test", "https://api.example.test")
     let rt = build_runtime(cfg, empty_cred_cache())?
-    defer wipe_runtime(move rt)
+    let acp_sh = std.sync.Shared.new_mutex<FakeAcpSt>(FakeAcpSt { calls: 0u64, killed: 0u64, init_done: false, session_done: false })
+    defer drop_acp(move acp_sh)
+    defer { provide { FakeAcpTransport(move acp_sh.share()) } { wipe_runtime(move rt) } }
     let (ok0, h0) = runtime_health_json(rt)
     assert(ok0 && h0.contains("\"status\":\"ok\""))
 
@@ -260,7 +269,7 @@ test "runtime status, health, and drain preserve underlying probe health" {
     assert(try { let _ = runtime_set_draining(mut rt, "missing", true, "x")?; false } catch { _ => true })
 }
 
-test "runtime dispatches acp_stdio provider and shuts down isolated group" {
+test "runtime persists acp_stdio pool across chat and call_raw, then shuts down on wipe_runtime" {
     let acp_prof = model.ProviderProfile {
         name: "acp-worker",
         kind: .AcpStdio,
@@ -288,8 +297,7 @@ test "runtime dispatches acp_stdio provider and shuts down isolated group" {
         providers: [acp_prof],
     }
     let rt = build_runtime(cfg, empty_cred_cache())?
-    defer wipe_runtime(move rt)
-    let acp_sh = std.sync.Shared.new_mutex<FakeAcpSt>(FakeAcpSt { calls: 0u64, killed: 0u64, init_done: false })
+    let acp_sh = std.sync.Shared.new_mutex<FakeAcpSt>(FakeAcpSt { calls: 0u64, killed: 0u64, init_done: false, session_done: false })
     defer drop_acp(move acp_sh)
     let req = model.ChatRequest {
         request_id: "acp-1",
@@ -298,14 +306,22 @@ test "runtime dispatches acp_stdio provider and shuts down isolated group" {
         tools: Vec.new<model.ToolDefinition>(),
         policy: model.ZdrPolicy.local_only(),
     }
-    let (exec, _) = provide { FakeAcpTransport(move acp_sh.share()), http.Client.Stub(http.ClientStubConfig.empty()) } {
-        dispatch_chat_with_runtime(mut rt, req, .Some("acp-worker"), 5_000u64)?
+    let (e1_res, raw_res, killed_warm, killed_after) = provide { FakeAcpTransport(move acp_sh.share()), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let r1 = try { dispatch_chat_with_runtime(mut rt, req, .Some("acp-worker"), 5_000u64)? }
+        let r2 = try { dispatch_acp_raw(mut rt, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\",\"params\":{}}", 6_000u64)? }
+        let k_warm = acp_sh.with_mutex { st => st.killed }
+        wipe_runtime(move rt)
+        let k_after = acp_sh.with_mutex { st => st.killed }
+        (r1, r2, k_warm, k_after)
     }
-    let killed = acp_sh.with_mutex { st => st.killed }
+    let (exec, _) = e1_res?
+    let raw_out = raw_res?
     assert(exec.response.provider == "acp-worker")
     assert(exec.response.provider_kind == .AcpStdio)
     assert(exec.response.content.contains("acp-ok"))
-    assert(killed == 1u64)
+    assert(raw_out.contains("\"id\":7") && raw_out.contains("\"pong\":true"))
+    assert(killed_warm == 0u64)
+    assert(killed_after == 1u64)
 }
 
 test "doctor_check_config accepts valid config and flags unallowlisted egress and bad socket" {
@@ -365,23 +381,19 @@ test "preload_credentials resolves env outside runtime layers and fails closed p
     }
     defer wipe_cred_cache(move creds)
 
-    let opt_none = lookup_cached_cred(creds, p_none)?
-    assert(opt_none.is_none())
-    if move opt_none is .Some(c) { model.SecretCredential.wipe(move c) }
+    let none_ok = with_cached_cred<bool>(creds, p_none, { opt_c => opt_c.is_none() })?
+    assert(none_ok)
 
-    let opt_ok = lookup_cached_cred(creds, p_ok)?
-    match move opt_ok {
-        .Some(c) => {
-            assert(model.SecretCredential.with_bytes<u64>(c, { bs => bs.len() }) == synthetic.len())
-            assert(!std.text.show(c).contains(synthetic))
-            model.SecretCredential.wipe(move c)
-        },
-        .None => assert(false),
-    }
+    let ok_checked = with_cached_cred<bool>(creds, p_ok, { opt_c =>
+        match opt_c {
+            .Some(c) => model.SecretCredential.with_bytes<u64>(c, { bs => bs.len() }) == synthetic.len() && !std.text.show(c).contains(synthetic),
+            .None => false,
+        }
+    })?
+    assert(ok_checked)
 
     let miss_failed = try {
-        let opt_m = lookup_cached_cred(creds, p_miss)?
-        if move opt_m is .Some(c) { model.SecretCredential.wipe(move c) }
+        let _ = with_cached_cred<bool>(creds, p_miss, { _ => true })?
         false
     } catch {
         providers.AdapterError.InvalidConfig { message } => message.contains("BP_MAIN_CRED_MISS"),
@@ -392,8 +404,7 @@ test "preload_credentials resolves env outside runtime layers and fails closed p
     let empty_creds = empty_cred_cache()
     defer wipe_cred_cache(move empty_creds)
     let uncached_failed = try {
-        let opt_u = lookup_cached_cred(empty_creds, p_ok)?
-        if move opt_u is .Some(c) { model.SecretCredential.wipe(move c) }
+        let _ = with_cached_cred<bool>(empty_creds, p_ok, { _ => true })?
         false
     } catch {
         providers.AdapterError.InvalidConfig { message } => message.contains("prim"),
@@ -414,7 +425,7 @@ test "RuntimeGatewayBackend serves health, status, and chat without requiring st
     }
     let rt = build_runtime(cfg, move creds)?
     let rt_sh = std.sync.Shared.new_mutex<PoolRuntime>(rt)
-    let acp_sh = std.sync.Shared.new_mutex<FakeAcpSt>(FakeAcpSt { calls: 0u64, killed: 0u64, init_done: false })
+    let acp_sh = std.sync.Shared.new_mutex<FakeAcpSt>(FakeAcpSt { calls: 0u64, killed: 0u64, init_done: false, session_done: false })
     defer drop_acp(move acp_sh)
     let stub = http.ClientStubConfig.empty()
         .with_route(json_route("/v1/chat/completions", 200u16, openai_body("resp-gw-01", "gw-ok")))

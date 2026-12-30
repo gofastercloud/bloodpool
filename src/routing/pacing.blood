@@ -125,8 +125,10 @@ priv struct ProviderBucket {
 }
 
 /// Multi-provider priority AIMD token-bucket and RPM/TPM pacer.
+/// Stores buckets in a contiguous `Vec` indexed by provider name so updates mutate in place.
 pub struct Pacer {
-    priv buckets: Map<str, ProviderBucket>,
+    priv index: Map<str, u64>,
+    priv buckets: Vec<ProviderBucket>,
 }
 
 /// Exact overflow-safe `floor(value * bps / BPS_SCALE)` for `bps <= BPS_SCALE`.
@@ -162,18 +164,9 @@ priv fn build_retry_driver(cfg: PacingConfig) -> schedule.Driver fails { PacingE
     schedule.Driver.new(move bounded)
 }
 
-priv fn copy_bucket(b: ProviderBucket) -> ProviderBucket {
-    ProviderBucket {
-        config: b.config, factor_bps: b.factor_bps, consecutive_successes: b.consecutive_successes,
-        rpm_lim: b.rpm_lim.clone(), tpm_lim: b.tpm_lim.clone(), retry_driver: b.retry_driver.clone(),
-        admitted: b.admitted, throttled: b.throttled, throttled_priority: b.throttled_priority,
-        decreases: b.decreases, increases: b.increases, backoff_attempts: b.backoff_attempts,
-    }
-}
-
-priv fn get_bucket(p: Pacer, provider: str) -> ProviderBucket fails { PacingError } {
-    let .Some(b) = p.buckets.get_view(provider) else { fail .UnknownProvider }
-    copy_bucket(b)
+priv fn bucket_index(p: Pacer, provider: str) -> u64 fails { PacingError } {
+    let .Some(idx) = p.index.get_view(provider) else { fail .UnknownProvider }
+    idx
 }
 
 priv fn sync_bucket_rates(mut b: ProviderBucket, now_ns: u64) {
@@ -212,13 +205,13 @@ priv fn probe_reserve_wait(lim: ratelimit.Limiter, now_ns: u64, target_tokens: u
 }
 
 /// Creates a new empty [[Pacer]].
-pub fn Pacer.new() -> Pacer { Pacer { buckets: Map.new<str, ProviderBucket>() } }
+pub fn Pacer.new() -> Pacer { Pacer { index: Map.new<str, u64>(), buckets: Vec.new<ProviderBucket>() } }
 
 /// Registers a provider with its validated [[PacingConfig]].
 pub fn Pacer.register(mut p: Pacer, provider: str, cfg: PacingConfig) fails { PacingError } {
     if provider.trim().is_empty() { fail .InvalidConfig }
     cfg.validate()?
-    if p.buckets.contains(provider) { fail .DuplicateProvider }
+    if p.index.contains(provider) { fail .DuplicateProvider }
     let init_factor: u64 = cfg.aimd.max_factor_bps
     let rpm_lim = ratelimit.Limiter.new(ratelimit.Config {
         rate: ratelimit.Rate.per_minute(scale_positive(cfg.base_rpm, init_factor)),
@@ -229,12 +222,14 @@ pub fn Pacer.register(mut p: Pacer, provider: str, cfg: PacingConfig) fails { Pa
         burst: resolved_burst(cfg.tpm_burst, cfg.base_tpm),
     })
     let retry_driver = build_retry_driver(cfg)?
-    p.buckets.insert(provider.clone(), ProviderBucket {
+    let idx: u64 = p.buckets.len()
+    p.buckets.push(ProviderBucket {
         config: cfg, factor_bps: init_factor, consecutive_successes: 0u64,
         rpm_lim, tpm_lim, retry_driver,
         admitted: 0u64, throttled: 0u64, throttled_priority: 0u64,
         decreases: 0u64, increases: 0u64, backoff_attempts: 0u64,
     })
+    p.index.insert(provider.clone(), idx)
 }
 
 /// Registers every enabled provider from a validated [[bloodpool.model.GatewayConfig]].
@@ -253,134 +248,126 @@ pub fn Pacer.try_acquire(
     est_tokens: u64,
     now_ns: u64,
 ) -> PaceDecision fails { PacingError } {
-    let b: ProviderBucket = get_bucket(p, provider)?
-    let rpm_burst: u64 = b.rpm_lim.burst()
-    let tpm_burst: u64 = b.tpm_lim.burst()
+    let idx: u64 = bucket_index(p, provider)?
+    let rpm_burst: u64 = p.buckets[idx].rpm_lim.burst()
+    let tpm_burst: u64 = p.buckets[idx].tpm_lim.burst()
     if 1u64 > rpm_burst || est_tokens > tpm_burst {
-        b.throttled = b.throttled + 1u64
-        p.buckets.insert(provider.clone(), b)
+        p.buckets[idx].throttled = p.buckets[idx].throttled + 1u64
         return .ExceedsBurst { rpm_exceeded: 1u64 > rpm_burst, tpm_exceeded: est_tokens > tpm_burst }
     }
-    let rpm_wait_opt = probe_retry_ns(b.rpm_lim, now_ns, 1u64)
-    let tpm_wait_opt = probe_retry_ns(b.tpm_lim, now_ns, est_tokens)
+    let rpm_wait_opt = probe_retry_ns(p.buckets[idx].rpm_lim, now_ns, 1u64)
+    let tpm_wait_opt = probe_retry_ns(p.buckets[idx].tpm_lim, now_ns, est_tokens)
     if rpm_wait_opt.is_some() || tpm_wait_opt.is_some() {
-        b.throttled = b.throttled + 1u64
-        p.buckets.insert(provider.clone(), b)
+        p.buckets[idx].throttled = p.buckets[idx].throttled + 1u64
         return .Throttled {
             retry_after_ns: std.num.max<u64>(rpm_wait_opt ?? 0u64, tpm_wait_opt ?? 0u64),
             priority, rpm_limited: rpm_wait_opt.is_some(), tpm_limited: tpm_wait_opt.is_some(),
         }
     }
-    let rpm_need: u64 = 1u64 + priority_reserve(rpm_burst, priority, b.config.aimd)
-    let tpm_need: u64 = if est_tokens == 0u64 { 0u64 } else { est_tokens + priority_reserve(tpm_burst, priority, b.config.aimd) }
-    let rpm_prio_block: bool = b.rpm_lim.available_tokens(now_ns) < rpm_need
-    let tpm_prio_block: bool = tpm_need > 0u64 && b.tpm_lim.available_tokens(now_ns) < tpm_need
+    let aimd = p.buckets[idx].config.aimd
+    let rpm_need: u64 = 1u64 + priority_reserve(rpm_burst, priority, aimd)
+    let tpm_need: u64 = if est_tokens == 0u64 { 0u64 } else { est_tokens + priority_reserve(tpm_burst, priority, aimd) }
+    let rpm_prio_block: bool = p.buckets[idx].rpm_lim.available_tokens(now_ns) < rpm_need
+    let tpm_prio_block: bool = tpm_need > 0u64 && p.buckets[idx].tpm_lim.available_tokens(now_ns) < tpm_need
     if rpm_prio_block || tpm_prio_block {
-        let rw: u64 = if rpm_prio_block { probe_reserve_wait(b.rpm_lim, now_ns, rpm_need) } else { 0u64 }
-        let tw: u64 = if tpm_prio_block { probe_reserve_wait(b.tpm_lim, now_ns, tpm_need) } else { 0u64 }
-        b.throttled = b.throttled + 1u64
-        b.throttled_priority = b.throttled_priority + 1u64
-        p.buckets.insert(provider.clone(), b)
+        let rw: u64 = if rpm_prio_block { probe_reserve_wait(p.buckets[idx].rpm_lim, now_ns, rpm_need) } else { 0u64 }
+        let tw: u64 = if tpm_prio_block { probe_reserve_wait(p.buckets[idx].tpm_lim, now_ns, tpm_need) } else { 0u64 }
+        p.buckets[idx].throttled = p.buckets[idx].throttled + 1u64
+        p.buckets[idx].throttled_priority = p.buckets[idx].throttled_priority + 1u64
         return .Throttled {
             retry_after_ns: std.num.max<u64>(rw, tw),
             priority, rpm_limited: rpm_prio_block, tpm_limited: tpm_prio_block,
         }
     }
-    let _ = b.rpm_lim.allow_n(now_ns, 1u64)
-    if est_tokens > 0u64 { let _ = b.tpm_lim.allow_n(now_ns, est_tokens) }
-    b.admitted = b.admitted + 1u64
-    p.buckets.insert(provider.clone(), b)
+    let _ = p.buckets[idx].rpm_lim.allow_n(now_ns, 1u64)
+    if est_tokens > 0u64 { let _ = p.buckets[idx].tpm_lim.allow_n(now_ns, est_tokens) }
+    p.buckets[idx].admitted = p.buckets[idx].admitted + 1u64
     .Allowed
 }
 
 /// Records a successful request for `provider`, resetting backoff and applying AIMD additive increase.
 pub fn Pacer.record_success(mut p: Pacer, provider: str, now_ns: u64) -> u64 fails { PacingError } {
-    let b: ProviderBucket = get_bucket(p, provider)?
-    b.retry_driver.reset()
-    b.consecutive_successes = b.consecutive_successes + 1u64
-    if b.consecutive_successes >= b.config.aimd.successes_per_increase {
-        b.consecutive_successes = 0u64
-        if b.factor_bps < b.config.aimd.max_factor_bps {
-            b.factor_bps = std.num.min<u64>(b.config.aimd.max_factor_bps, b.factor_bps + b.config.aimd.add_step_bps)
-            b.increases = b.increases + 1u64
-            sync_bucket_rates(mut b, now_ns)
+    let idx: u64 = bucket_index(p, provider)?
+    p.buckets[idx].retry_driver.reset()
+    let aimd = p.buckets[idx].config.aimd
+    p.buckets[idx].consecutive_successes = p.buckets[idx].consecutive_successes + 1u64
+    if p.buckets[idx].consecutive_successes >= aimd.successes_per_increase {
+        p.buckets[idx].consecutive_successes = 0u64
+        if p.buckets[idx].factor_bps < aimd.max_factor_bps {
+            p.buckets[idx].factor_bps = std.num.min<u64>(aimd.max_factor_bps, p.buckets[idx].factor_bps + aimd.add_step_bps)
+            p.buckets[idx].increases = p.buckets[idx].increases + 1u64
+            sync_bucket_rates(mut p.buckets[idx], now_ns)
         }
     }
-    let cur: u64 = b.factor_bps
-    p.buckets.insert(provider.clone(), b)
-    cur
+    p.buckets[idx].factor_bps
 }
 
 /// Records congestion for `provider`, applying AIMD multiplicative decrease and returning
 /// the deterministic `pkg/schedule` backoff delay (respecting `retry_after_ns`).
 pub fn Pacer.record_congestion(mut p: Pacer, provider: str, retry_after_ns: Option<u64>, now_ns: u64) -> u64 fails { PacingError } {
-    let b: ProviderBucket = get_bucket(p, provider)?
-    b.consecutive_successes = 0u64
-    let clamped: u64 = std.num.max<u64>(b.config.aimd.min_factor_bps, mul_bps(b.factor_bps, b.config.aimd.mult_decrease_bps))
-    if clamped < b.factor_bps {
-        b.factor_bps = clamped
-        b.decreases = b.decreases + 1u64
-        sync_bucket_rates(mut b, now_ns)
+    let idx: u64 = bucket_index(p, provider)?
+    p.buckets[idx].consecutive_successes = 0u64
+    let aimd = p.buckets[idx].config.aimd
+    let clamped: u64 = std.num.max<u64>(aimd.min_factor_bps, mul_bps(p.buckets[idx].factor_bps, aimd.mult_decrease_bps))
+    if clamped < p.buckets[idx].factor_bps {
+        p.buckets[idx].factor_bps = clamped
+        p.buckets[idx].decreases = p.buckets[idx].decreases + 1u64
+        sync_bucket_rates(mut p.buckets[idx], now_ns)
     }
-    let delay: u64 = match b.retry_driver.step(now_ns, 0u64, retry_after_ns) {
-        .Continue { delay_ns, .. } => { b.backoff_attempts = b.backoff_attempts + 1u64; delay_ns },
-        .Done => retry_after_ns ?? b.config.retry_max_ns,
+    match p.buckets[idx].retry_driver.step(now_ns, 0u64, retry_after_ns) {
+        .Continue { delay_ns, .. } => { p.buckets[idx].backoff_attempts = p.buckets[idx].backoff_attempts + 1u64; delay_ns },
+        .Done => retry_after_ns ?? p.buckets[idx].config.retry_max_ns,
     }
-    p.buckets.insert(provider.clone(), b)
-    delay
 }
 
 /// Advances the deterministic `pkg/schedule` backoff driver without altering AIMD rate.
 pub fn Pacer.next_backoff_ns(mut p: Pacer, provider: str, retry_after_ns: Option<u64>, now_ns: u64) -> Option<u64> fails { PacingError } {
-    let b: ProviderBucket = get_bucket(p, provider)?
-    let out: Option<u64> = match b.retry_driver.step(now_ns, 0u64, retry_after_ns) {
-        .Continue { delay_ns, .. } => { b.backoff_attempts = b.backoff_attempts + 1u64; .Some(delay_ns) },
+    let idx: u64 = bucket_index(p, provider)?
+    match p.buckets[idx].retry_driver.step(now_ns, 0u64, retry_after_ns) {
+        .Continue { delay_ns, .. } => { p.buckets[idx].backoff_attempts = p.buckets[idx].backoff_attempts + 1u64; .Some(delay_ns) },
         .Done => .None,
     }
-    p.buckets.insert(provider.clone(), b)
-    out
 }
 
 /// Resets AIMD factor, token buckets, and retry backoff driver for `provider` at `now_ns`.
 pub fn Pacer.reset_provider(mut p: Pacer, provider: str, now_ns: u64) fails { PacingError } {
-    let b: ProviderBucket = get_bucket(p, provider)?
-    b.factor_bps = b.config.aimd.max_factor_bps
-    b.consecutive_successes = 0u64
-    b.rpm_lim.reset()
-    b.tpm_lim.reset()
-    sync_bucket_rates(mut b, now_ns)
-    b.retry_driver.reset()
-    p.buckets.insert(provider.clone(), b)
+    let idx: u64 = bucket_index(p, provider)?
+    p.buckets[idx].factor_bps = p.buckets[idx].config.aimd.max_factor_bps
+    p.buckets[idx].consecutive_successes = 0u64
+    p.buckets[idx].rpm_lim.reset()
+    p.buckets[idx].tpm_lim.reset()
+    sync_bucket_rates(mut p.buckets[idx], now_ns)
+    p.buckets[idx].retry_driver.reset()
 }
 
 /// Returns the current AIMD factor (in basis points) for `provider`, if registered.
 pub fn Pacer.factor_bps(p: Pacer, provider: str) -> Option<u64> {
-    let .Some(b) = p.buckets.get_view(provider) else { return .None }
-    .Some(b.factor_bps)
+    let .Some(idx) = p.index.get_view(provider) else { return .None }
+    .Some(p.buckets[idx].factor_bps)
 }
 
 /// Returns the effective AIMD-adjusted RPM for `provider`, if registered.
 pub fn Pacer.effective_rpm(p: Pacer, provider: str) -> Option<u64> {
-    let .Some(b) = p.buckets.get_view(provider) else { return .None }
-    .Some(scale_positive(b.config.base_rpm, b.factor_bps))
+    let .Some(idx) = p.index.get_view(provider) else { return .None }
+    .Some(scale_positive(p.buckets[idx].config.base_rpm, p.buckets[idx].factor_bps))
 }
 
 /// Returns the effective AIMD-adjusted TPM for `provider`, if registered.
 pub fn Pacer.effective_tpm(p: Pacer, provider: str) -> Option<u64> {
-    let .Some(b) = p.buckets.get_view(provider) else { return .None }
-    .Some(scale_positive(b.config.base_tpm, b.factor_bps))
+    let .Some(idx) = p.index.get_view(provider) else { return .None }
+    .Some(scale_positive(p.buckets[idx].config.base_tpm, p.buckets[idx].factor_bps))
 }
 
 /// Returns a deterministic telemetry snapshot for `provider` as of `now_ns`.
 pub fn Pacer.snapshot(p: Pacer, provider: str, now_ns: u64) -> Option<ProviderPacingSnapshot> {
-    let .Some(b) = p.buckets.get_view(provider) else { return .None }
+    let .Some(idx) = p.index.get_view(provider) else { return .None }
     .Some(ProviderPacingSnapshot {
-        provider: provider.clone(), aimd_factor_bps: b.factor_bps,
-        effective_rpm: scale_positive(b.config.base_rpm, b.factor_bps),
-        effective_tpm: scale_positive(b.config.base_tpm, b.factor_bps),
-        available_rpm_tokens: b.rpm_lim.available_tokens(now_ns),
-        available_tpm_tokens: b.tpm_lim.available_tokens(now_ns),
-        admitted: b.admitted, throttled: b.throttled, throttled_priority: b.throttled_priority,
-        decreases: b.decreases, increases: b.increases, backoff_attempts: b.backoff_attempts,
+        provider: provider.clone(), aimd_factor_bps: p.buckets[idx].factor_bps,
+        effective_rpm: scale_positive(p.buckets[idx].config.base_rpm, p.buckets[idx].factor_bps),
+        effective_tpm: scale_positive(p.buckets[idx].config.base_tpm, p.buckets[idx].factor_bps),
+        available_rpm_tokens: p.buckets[idx].rpm_lim.available_tokens(now_ns),
+        available_tpm_tokens: p.buckets[idx].tpm_lim.available_tokens(now_ns),
+        admitted: p.buckets[idx].admitted, throttled: p.buckets[idx].throttled, throttled_priority: p.buckets[idx].throttled_priority,
+        decreases: p.buckets[idx].decreases, increases: p.buckets[idx].increases, backoff_attempts: p.buckets[idx].backoff_attempts,
     })
 }

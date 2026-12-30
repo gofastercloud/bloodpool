@@ -78,38 +78,26 @@ fn parse_positional(mut opts: CliOptions, a: str, saw_cmd: bool) -> bool fails {
     fail CliError { message: "unexpected positional argument: '${a}'" }
 }
 
-fn step_cli_arg(mut opts: CliOptions, args: Vec<str>, i: u64, saw_cmd: bool) -> (bool, u64, bool) fails { CliError } {
+fn parse_cli_args_step(mut opts: CliOptions, args: Vec<str>, i: u64, saw_cmd: bool) -> (bool, u64, bool) fails { CliError } {
     let a = args[i]
     if a == "-h" || a == "--help" { opts.command = "help"; return (true, i + 1u64, saw_cmd) }
     if a == "-V" || a == "--version" { opts.command = "version"; return (true, i + 1u64, saw_cmd) }
     if a == telemetry.FLAG_NO_TELLTALE || a.starts_with("${telemetry.FLAG_TELLTALE_UDS}=") { return (false, i + 1u64, saw_cmd) }
-    if a == telemetry.FLAG_TELLTALE_UDS {
-        if i + 1u64 >= args.len() { fail CliError { message: "missing value for ${telemetry.FLAG_TELLTALE_UDS}" } }
-        return (false, i + 2u64, saw_cmd)
-    }
+    if a == telemetry.FLAG_TELLTALE_UDS { if i + 1u64 >= args.len() { fail CliError { message: "missing value for ${telemetry.FLAG_TELLTALE_UDS}" } }; return (false, i + 2u64, saw_cmd) }
     if parse_opt_value(mut opts, args, i)? is .Some(next) { return (false, next, saw_cmd) }
-    if a.starts_with("-") { fail CliError { message: "unknown option: '${a}'" } }
-    (false, i + 1u64, parse_positional(mut opts, a, saw_cmd)?)
+    if a.starts_with("-") { fail CliError { message: "unknown option: '${a}'" } }; (false, i + 1u64, parse_positional(mut opts, a, saw_cmd)?)
 }
-
 /// Parses CLI arguments (excluding argv[0]) into [[CliOptions]].
 pub fn parse_cli_args(args: Vec<str>) -> CliOptions fails { CliError } {
-    let (tt_uds, no_tt) = telemetry.parse_cli_flags(args)
-    let opts = CliOptions { telltale_uds: tt_uds, no_telltale: no_tt }
+    let (tt_uds, no_tt) = telemetry.parse_cli_flags(args); let opts = CliOptions { telltale_uds: tt_uds, no_telltale: no_tt }
     let saw_cmd: bool = false; let i: u64 = 0u64
-    while i < args.len() {
-        let (done, next_i, next_saw_cmd) = step_cli_arg(mut opts, args, i, saw_cmd)?
-        i = next_i; saw_cmd = next_saw_cmd
-        if done { return opts }
-    }
+    while i < args.len() { let (done, next_i, next_saw_cmd) = parse_cli_args_step(mut opts, args, i, saw_cmd)?; i = next_i; saw_cmd = next_saw_cmd; if done { return opts } }
     opts
 }
 
-fn first_non_empty(cands: Vec<Option<str>>) -> Option<str> {
-    for c in cands { if c is .Some(s) { let t = s.trim(); if !t.is_empty() { return .Some(t.clone()) } } }
-    .None
-}
+fn first_non_empty(cands: Vec<Option<str>>) -> Option<str> { for c in cands { if c is .Some(s) { let t = s.trim(); if !t.is_empty() { return .Some(t.clone()) } } }; .None }
 fn join_path(dir: str, leaf: str) -> str { if dir.ends_with("/") { "${dir}${leaf}" } else { "${dir}/${leaf}" } }
+fn collect_argv() -> Vec<str> needs { std.sys.Env } { let out: Vec<str> = Vec.new<str>(); let i: u64 = 1u64; while std.sys.Env.arg(i) is .Some(a) { out.push(a); i = i + 1u64 }; out }
 
 /// Resolves gateway socket path: `--socket` > `BLOODPOOL_SOCKET` > `cfg_sock` > `$XDG_RUNTIME_DIR/bloodpool/bloodpool.sock`.
 pub fn resolve_socket_path(cli_sock: Option<str>, env_sock: Option<str>, cfg_sock: str, runtime_dir: Option<str>) -> str {
@@ -126,12 +114,6 @@ pub fn resolve_config_path(cli_cfg: Option<str>, env_cfg: Option<str>, home_dir:
     .None
 }
 
-fn collect_argv() -> Vec<str> needs { std.sys.Env } {
-    let out: Vec<str> = Vec.new<str>(); let i: u64 = 1u64
-    while std.sys.Env.arg(i) is .Some(a) { out.push(a); i = i + 1u64 }
-    out
-}
-
 fn current_uid() -> u32 needs { std.sys.Unix, std.sys.Net } fails { CliError } {
     let (a, b) = std.sys.Unix.pair() catch { _ => fail CliError { message: "failed to determine current UID" } }
     defer std.sys.Net.close_quiet(move a); defer std.sys.Net.close_quiet(move b)
@@ -140,17 +122,10 @@ fn current_uid() -> u32 needs { std.sys.Unix, std.sys.Net } fails { CliError } {
 
 fn write_line(s: str) needs { std.sys.Stdio } { let _ = std.sys.Stdio.write_out("${s}\n") catch { _ => {} } }
 fn write_err(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
-
 /// Linear cache of preloaded provider credentials so runtime layers never need non-shareable `std.sys.Env`.
 linear struct CredEntry { provider: str, cred: model.SecretCredential }
 linear struct CredCache { entries: Vec<CredEntry>, missing: Map<str, str> }
-fn wipe_cred_cache(move c: CredCache) {
-    let CredCache { entries, missing: _ } = move c
-    for e in move entries { let CredEntry { provider: _, cred } = move e; model.SecretCredential.wipe(move cred) }
-}
-fn clone_cred(c: model.SecretCredential, label: str) -> model.SecretCredential {
-    model.SecretCredential.with_bytes(c, { raw => let buf: Vec<u8> = Vec.new<u8>(); buf.push_bytes(raw); model.SecretCredential.from_mut(label, mut buf) })
-}
+fn wipe_cred_cache(move c: CredCache) { let CredCache { entries, missing: _ } = move c; for e in move entries { let CredEntry { provider: _, cred } = move e; model.SecretCredential.wipe(move cred) } }
 
 /// Resolves configured provider credentials outside `http.Client.Live` runtime layers; failures are recorded per provider.
 fn preload_credentials(cfg: model.GatewayConfig) -> CredCache needs { std.sys.Env } {
@@ -166,22 +141,26 @@ fn preload_credentials(cfg: model.GatewayConfig) -> CredCache needs { std.sys.En
     CredCache { entries, missing }
 }
 
-fn lookup_cached_cred(creds: CredCache, prof: model.ProviderProfile) -> Option<model.SecretCredential> fails { providers.AdapterError } {
-    if prof.cred_env.is_none() { return .None }
-    for i in 0u64..creds.entries.len() { if creds.entries[i].provider == prof.name { return .Some(clone_cred(creds.entries[i].cred, prof.name)) } }
+/// Borrows the preloaded credential for `prof` into `f` without cloning secret bytes.
+fn with_cached_cred<R: ?Discard>(creds: CredCache, prof: model.ProviderProfile, f: |Option<view model.SecretCredential>| -> R fails E) -> R fails { providers.AdapterError, E } {
+    if prof.cred_env.is_none() { return f(.None)? }
+    for i in 0u64..creds.entries.len() { if creds.entries[i].provider == prof.name { return f(.Some(creds.entries[i].cred))? } }
     if creds.missing.get_view(prof.name) is .Some(msg) { fail providers.AdapterError.InvalidConfig { message: msg.to_owned() } }
     fail providers.AdapterError.InvalidConfig { message: "missing preloaded credential for provider '${prof.name}'" }
 }
 
-/// In-process runtime state uniting config, router, session pool, response-ID dedup, and preloaded credentials.
+/// In-process runtime state uniting config, router, session pool, dedup, credentials, and warm ACP pools.
+/// Note: Blood 0.0.26 `Map` requires `Discard` values, so linear `AcpPool` instances live in `acp_pools` indexed by `acp_index`.
 linear struct PoolRuntime {
     cfg: model.GatewayConfig, router: routing.FailoverRouter, pool: pool.SessionPool,
     dedup: providers.ResponseIdDedup, creds: CredCache,
+    acp_index: Map<str, u64>, acp_pools: Vec<providers.AcpPool>,
     requests_total: u64 = 0u64, failures_total: u64 = 0u64, duplicate_ids: u64 = 0u64,
 }
 
-fn wipe_runtime(move rt: PoolRuntime) {
-    let PoolRuntime { cfg: _, router: _, pool: _, dedup: _, creds, requests_total: _, failures_total: _, duplicate_ids: _ } = move rt
+fn wipe_runtime(move rt: PoolRuntime) needs { providers.AcpTransport } {
+    let PoolRuntime { cfg: _, router: _, pool: _, dedup: _, creds, acp_index: _, acp_pools, requests_total: _, failures_total: _, duplicate_ids: _ } = move rt
+    Vec.drain_with<providers.AcpPool>(move acp_pools, { move ap => { let _ = providers.AcpPool.shutdown(move ap) } })
     wipe_cred_cache(move creds)
 }
 
@@ -195,7 +174,7 @@ fn build_router_and_pool(cfg: model.GatewayConfig) -> (routing.FailoverRouter, p
 
 fn build_runtime(cfg: model.GatewayConfig, move creds: CredCache) -> PoolRuntime fails { CliError } {
     let (router, sess_pool) = build_router_and_pool(cfg) catch { e => { wipe_cred_cache(move creds); fail e } }
-    PoolRuntime { cfg: cfg.clone(), router, pool: sess_pool, dedup: providers.ResponseIdDedup.new(DEFAULT_DEDUP_CAPACITY), creds }
+    PoolRuntime { cfg: cfg.clone(), router, pool: sess_pool, dedup: providers.ResponseIdDedup.new(DEFAULT_DEDUP_CAPACITY), creds, acp_index: Map.new<str, u64>(), acp_pools: Vec.new_linear<providers.AcpPool>() }
 }
 
 fn find_profile(cfg: model.GatewayConfig, name: str) -> Option<model.ProviderProfile> { for p in cfg.providers { if p.name == name { return .Some(p.clone()) } }; .None }
@@ -225,25 +204,45 @@ fn map_adapter_err(err: providers.AdapterError) -> (u16, Option<u16>, str, str) 
     }
 }
 
-/// Dispatches an HTTP provider request, mutating `dedup` in place so `provider_response_id` persists.
-fn dispatch_http_provider(
-    prof: model.ProviderProfile, req: model.ChatRequest, policy: security.EgressPolicy, mut dedup: providers.ResponseIdDedup, creds: CredCache,
-) -> providers.AdapterOutcome needs { http.Client } fails { providers.AdapterError } {
+/// Dispatches an HTTP provider request using a borrowed credential and mutating `dedup` in place.
+fn dispatch_http_provider(prof: model.ProviderProfile, req: model.ChatRequest, policy: security.EgressPolicy, mut dedup: providers.ResponseIdDedup, creds: CredCache) -> providers.AdapterOutcome needs { http.Client } fails { providers.AdapterError } {
     let adapter_cfg = providers.HttpAdapterConfig.from_profile(prof)?
-    let cred: Option<model.SecretCredential> = lookup_cached_cred(creds, prof)?
-    defer { if move cred is .Some(c) { model.SecretCredential.wipe(move c) } }
-    providers.execute_chat(adapter_cfg, req, cred, policy, mut dedup)?
+    with_cached_cred<providers.AdapterOutcome>(creds, prof, { cred => providers.execute_chat_borrowed(adapter_cfg, req, cred, policy, mut dedup)? })?
+}
+
+fn ensure_acp_pool(mut rt: PoolRuntime, prof: model.ProviderProfile) -> u64 fails { server.GatewayBackendError } {
+    if rt.acp_index.get_view(prof.name) is .Some(idx) { return idx }
+    let acp_cfg = providers.AcpConfig.from_profile(prof) catch { e => fail server.GatewayBackendError { status: 500u16, code: "acp_config", message: std.text.show(e) } }
+    let ap = providers.AcpPool.new(move acp_cfg) catch { e => fail server.GatewayBackendError { status: 500u16, code: "acp_init", message: std.text.show(e) } }
+    let idx: u64 = rt.acp_pools.len(); rt.acp_pools.push_linear(move ap); rt.acp_index.insert(prof.name.clone(), idx); idx
 }
 
 fn extract_prompt_text(req: model.ChatRequest) -> str { let out: str = ""; for m in req.messages { if !out.is_empty() { out.push("\n") }; out.push(m.content) }; out }
-fn dispatch_acp_provider(prof: model.ProviderProfile, req: model.ChatRequest, now_ns: u64) -> model.ChatResponse needs { providers.AcpTransport } fails { server.GatewayBackendError } {
-    let acp_cfg = providers.AcpConfig.from_profile(prof) catch { e => fail server.GatewayBackendError { status: 500u16, code: "acp_config", message: std.text.show(e) } }
-    let ap = providers.AcpPool.new(move acp_cfg) catch { e => fail server.GatewayBackendError { status: 500u16, code: "acp_init", message: std.text.show(e) } }
-    let res = try { ap.prompt(".", extract_prompt_text(req), now_ns)? }; let _ = providers.AcpPool.shutdown(move ap)
-    match res {
-        .Ok(r) => model.ChatResponse { request_id: req.request_id.clone(), provider: prof.name.clone(), provider_kind: .AcpStdio, provider_response_id: r.session_id, model: prof.model.clone(), content: r.result_raw, tool_calls: Vec.new<model.ToolCall>(), finish_reason: .Stop, usage: model.TokenUsage.zero(), cache_hit: r.reused },
-        .Err(e) => fail server.GatewayBackendError { status: 502u16, code: "acp_error", message: std.text.show(e) },
+fn dispatch_acp_provider(mut rt: PoolRuntime, prof: model.ProviderProfile, req: model.ChatRequest, now_ns: u64) -> model.ChatResponse needs { providers.AcpTransport } fails { server.GatewayBackendError } {
+    let idx: u64 = ensure_acp_pool(mut rt, prof)?
+    let r = rt.acp_pools[idx].prompt(".", extract_prompt_text(req), now_ns) catch { e => fail server.GatewayBackendError { status: 502u16, code: "acp_error", message: std.text.show(e) } }
+    model.ChatResponse { request_id: req.request_id.clone(), provider: prof.name.clone(), provider_kind: .AcpStdio, provider_response_id: r.session_id, model: prof.model.clone(), content: r.result_raw, tool_calls: Vec.new<model.ToolCall>(), finish_reason: .Stop, usage: model.TokenUsage.zero(), cache_hit: r.reused }
+}
+
+fn dispatch_acp_raw(mut rt: PoolRuntime, raw_json: str, now_ns: u64) -> str needs { providers.AcpTransport } fails { server.GatewayBackendError } {
+    let acp_prof: Option<model.ProviderProfile> = .None
+    for p in rt.cfg.providers { if p.enabled && p.kind == .AcpStdio { acp_prof = .Some(p.clone()); break } }
+    let .Some(prof) = acp_prof else { fail server.GatewayBackendError { status: 503u16, code: "no_acp_provider", message: "no enabled acp_stdio provider" } }
+    let rpc_req = match (jsonrpc.parse_message(raw_json) catch { e => fail server.GatewayBackendError { status: 400u16, code: "invalid_jsonrpc", message: e.message } }) {
+        .Request { request } => request,
+        _ => fail server.GatewayBackendError { status: 400u16, code: "invalid_jsonrpc", message: "expected JSON-RPC 2.0 request object" },
     }
+    let idx: u64 = ensure_acp_pool(mut rt, prof)?
+    let res = rt.acp_pools[idx].call_raw(rpc_req.method, rpc_req.params, now_ns) catch {
+        providers.AcpError.JsonRpc { code, message } => {
+            let out = std.bytes.Bytes.with_capacity(128u64); jsonrpc.encode_error_into(rpc_req.id, jsonrpc.RpcError { code, message }, mut out)
+            return out.to_str() catch { _ => fail server.GatewayBackendError { status: 502u16, code: "acp_error", message: "invalid UTF-8 in JSON-RPC error" } }
+        },
+        e => fail server.GatewayBackendError { status: 502u16, code: "acp_error", message: std.text.show(e) },
+    }
+    let out = std.bytes.Bytes.with_capacity(res.result_raw.len() + 64u64)
+    jsonrpc.encode_result_raw_into(rpc_req.id, res.result_raw, mut out) catch { e => fail server.GatewayBackendError { status: 502u16, code: "acp_encode", message: e.message } }
+    out.to_str() catch { _ => fail server.GatewayBackendError { status: 502u16, code: "acp_error", message: "invalid UTF-8 in JSON-RPC result" } }
 }
 
 fn runtime_status_json(mut rt: PoolRuntime, now_ns: u64) -> str {
@@ -302,7 +301,7 @@ fn dispatch_chat_with_runtime(mut rt: PoolRuntime, req: model.ChatRequest, prefe
     let lease = rt.pool.acquire(prof.name, .Some(pool.sha256_request_prefix(req)), now_ns) catch { e => { rt.failures_total = rt.failures_total + 1u64; fail server.GatewayBackendError { status: 503u16, code: "pool_unavailable", message: std.text.show(e) } } }
     let was_warm: bool = pool.SessionLease.is_warm(lease); let fc: u64 = if decision.is_fallback { 1u64 } else { 0u64 }
     if prof.kind == .AcpStdio {
-        match try { dispatch_acp_provider(prof, req, now_ns)? } {
+        match try { dispatch_acp_provider(mut rt, prof, req, now_ns)? } {
             .Ok(resp) => { rt.pool.release(move lease, true, now_ns); record_outcome(mut rt, prof.name, true, .None, "", resp.duration_ms, now_ns); return (server.ChatExecution { response: model.ChatResponse { cache_hit: was_warm || resp.cache_hit, ..resp }, failover_count: fc }, false) },
             .Err(err) => { rt.pool.release(move lease, false, now_ns); record_outcome(mut rt, prof.name, false, non_zero_status(err.status), err.message.clone(), 0u64, now_ns); fail err },
         }
@@ -322,7 +321,7 @@ fn dispatch_chat_with_runtime(mut rt: PoolRuntime, req: model.ChatRequest, prefe
     }
 }
 
-fn release_rt(move sh: std.sync.Shared<std.sync.Mutex<PoolRuntime>>) { std.sync.Shared.release_mutex_with<PoolRuntime>(move sh, { move rt => wipe_runtime(move rt) }) }
+fn release_rt(move sh: std.sync.Shared<std.sync.Mutex<PoolRuntime>>) needs { providers.AcpTransport } { std.sync.Shared.release_mutex_with<PoolRuntime>(move sh, { move rt => wipe_runtime(move rt) }) }
 
 // Avoid `std.sys.Env` here: Blood 0.0.26 rejects non-shareable `std.sys.Env` alongside `http.Client.Live`
 // with `[access] worker_violation` on callers of the provided service.
@@ -336,12 +335,7 @@ layer RuntimeGatewayBackend(move rt_sh: std.sync.Shared<std.sync.Mutex<PoolRunti
     }
     fn acp(raw_json: str, _client_id: str) -> str fails { server.GatewayBackendError } {
         let now_ns = std.sys.Clock.now()
-        rt_sh.with_mutex { mut rt =>
-            let acp_prof: Option<model.ProviderProfile> = .None
-            for p in rt.cfg.providers { if p.enabled && p.kind == .AcpStdio { acp_prof = .Some(p.clone()); break } }
-            let .Some(prof) = acp_prof else { fail server.GatewayBackendError { status: 503u16, code: "no_acp_provider", message: "no enabled acp_stdio provider" } }
-            dispatch_acp_provider(prof, model.ChatRequest { request_id: "acp", model: prof.model.clone(), messages: [model.Message { role: .User, content: raw_json.clone() }], tools: Vec.new<model.ToolDefinition>() }, now_ns)?.content
-        }
+        rt_sh.with_mutex { mut rt => dispatch_acp_raw(mut rt, raw_json, now_ns)? }
     }
     fn status_json() -> str { let now_ns = std.sys.Clock.now(); rt_sh.with_mutex { mut rt => runtime_status_json(mut rt, now_ns) } }
     fn health_json() -> (bool, str) { rt_sh.with_mutex { rt => runtime_health_json(rt) } }
@@ -480,15 +474,10 @@ pub fn main()
     let raw_args = collect_argv()
     let opts = parse_cli_args(raw_args) catch { e => { write_err("bloodpool: ${e.message}\n\n${usage_text()}"); std.sys.Process.exit(2u8); return } }
     let code: u8 = provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Live, providers.LiveAcpTransport, telemetry.LiveTelltaleClock, telemetry.LiveTelltaleTransport } {
-        if opts.command == "version" { write_line(version_banner()); 0u8 }
-        else if opts.command == "help" { write_line(usage_text()); 0u8 }
-        else if opts.command == "serve" { run_serve(opts, raw_args) }
-        else if opts.command == "status" { run_query(opts, server.PATH_STATUS, false) }
-        else if opts.command == "health" { run_query(opts, server.PATH_HEALTH, true) }
-        else if opts.command == "doctor" { run_doctor(opts, raw_args) }
-        else if opts.command == "mcp" { run_mcp(opts) }
-        else if opts.command == "chat" { run_chat(opts) }
-        else { write_err(usage_text()); 2u8 }
+    if opts.command == "version" { write_line(version_banner()); 0u8 } else if opts.command == "help" { write_line(usage_text()); 0u8 }
+    else if opts.command == "serve" { run_serve(opts, raw_args) } else if opts.command == "status" { run_query(opts, server.PATH_STATUS, false) }
+    else if opts.command == "health" { run_query(opts, server.PATH_HEALTH, true) } else if opts.command == "doctor" { run_doctor(opts, raw_args) }
+    else if opts.command == "mcp" { run_mcp(opts) } else if opts.command == "chat" { run_chat(opts) } else { write_err(usage_text()); 2u8 }
     }
     if code != 0u8 { std.sys.Process.exit(code) }
 }

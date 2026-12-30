@@ -125,14 +125,15 @@ priv fn encode_messages(req: bloodpool.model.ChatRequest, include_system: bool, 
     out.push("]"); out
 }
 
-priv fn push_opt_limits(mut out: str, req: bloodpool.model.ChatRequest, wrapper: str, tok_key: str) {
+priv fn format_opt_limits(req: bloodpool.model.ChatRequest, wrapper: str, tok_key: str) -> str {
     let has_mt: bool = req.max_tokens.is_some(); let has_t: bool = req.temperature.is_some()
-    if !has_mt && !has_t { return }
-    if !wrapper.is_empty() { out.push(",\"${wrapper}\":{") }
+    if !has_mt && !has_t { return "" }
+    let out: str = if wrapper.is_empty() { "" } else { ",\"${wrapper}\":{" }
     let need_comma: bool = wrapper.is_empty()
     if req.max_tokens is .Some(mt) { out.push("${if need_comma { "," } else { "" }}\"${tok_key}\":${mt}"); need_comma = true }
     if req.temperature is .Some(t) { out.push("${if need_comma { "," } else { "" }}\"temperature\":${t}") }
     if !wrapper.is_empty() { out.push("}") }
+    out
 }
 
 /// Encodes a generic [[bloodpool.model.ChatRequest]] into the target provider's JSON wire format.
@@ -142,7 +143,7 @@ pub fn encode_request_body(cfg: HttpAdapterConfig, req: bloodpool.model.ChatRequ
         .Gemini => {
             let out: str = "{\"contents\":${encode_messages(req, false, true)}"
             if collect_system_prompt(req) is .Some(sp) { out.push(",\"systemInstruction\":{\"parts\":[{\"text\":${std.json.encode<str>(sp)}}]}") }
-            push_opt_limits(mut out, req, "generationConfig", "maxOutputTokens"); out.push("}"); out
+            out.push(format_opt_limits(req, "generationConfig", "maxOutputTokens")); out.push("}"); out
         },
         .Anthropic => {
             let out: str = "{\"model\":${mj},\"stream\":${req.stream},\"max_tokens\":${req.max_tokens ?? 1024u64}"
@@ -153,17 +154,18 @@ pub fn encode_request_body(cfg: HttpAdapterConfig, req: bloodpool.model.ChatRequ
         .OpenAiCompat | .MatildaAu => {
             let out: str = "{\"model\":${mj},\"stream\":${req.stream},\"messages\":${encode_messages(req, true, false)}"
             if req.stream { out.push(",\"stream_options\":{\"include_usage\":true}") }
-            push_opt_limits(mut out, req, "", "max_tokens"); out.push("}"); out
+            out.push(format_opt_limits(req, "", "max_tokens")); out.push("}"); out
         },
         .Ollama => {
             let out: str = "{\"model\":${mj},\"stream\":${req.stream},\"messages\":${encode_messages(req, true, false)}"
-            push_opt_limits(mut out, req, "options", "num_predict"); out.push("}"); out
+            out.push(format_opt_limits(req, "options", "num_predict")); out.push("}"); out
         },
         .AcpStdio => "{}",
     }
 }
 
-priv fn apply_auth_header(move http_req: http.ClientRequest, kind: bloodpool.model.ProviderKind, cred: Option<bloodpool.model.SecretCredential>) -> http.ClientRequest fails { AdapterError } {
+priv fn opt_cred_view(cred: Option<bloodpool.model.SecretCredential>) -> Option<view bloodpool.model.SecretCredential> { match cred { .Some(c) => .Some(c), .None => .None } }
+priv fn apply_auth_header(move http_req: http.ClientRequest, kind: bloodpool.model.ProviderKind, cred: Option<view bloodpool.model.SecretCredential>) -> http.ClientRequest fails { AdapterError } {
     if kind == .Anthropic { http_req = http_req.with_header("anthropic-version", ANTHROPIC_API_VERSION) catch { e => fail .InvalidConfig { message: std.text.show(e) } } }
     let .Some(c) = cred else { return http_req }
     let hdr_val: str = bloodpool.model.SecretCredential.with_bytes<str>(c, { bs => std.text.from_utf8_slice(bs) catch { _ => "" } })
@@ -176,9 +178,7 @@ priv fn apply_auth_header(move http_req: http.ClientRequest, kind: bloodpool.mod
     match move res { .Ok(r) => r, .Err(e) => fail .InvalidConfig { message: std.text.show(e) } }
 }
 
-/// Builds a hardened `http.ClientRequest` with finite timeouts, body limits, non-credential
-/// headers, and provider-specific credential custody.
-pub fn build_http_request(cfg: HttpAdapterConfig, req: bloodpool.model.ChatRequest, cred: Option<bloodpool.model.SecretCredential>) -> http.ClientRequest fails { AdapterError } {
+priv fn build_http_request_borrowed(cfg: HttpAdapterConfig, req: bloodpool.model.ChatRequest, cred: Option<view bloodpool.model.SecretCredential>) -> http.ClientRequest fails { AdapterError } {
     HttpAdapterConfig.validate(cfg)?
     let accept: str = if !req.stream { "application/json" } else if cfg.kind == .Ollama { "application/x-ndjson" } else { "text/event-stream" }
     let http_req: http.ClientRequest = http.ClientRequest.post(resolve_target_url(cfg, req.model, req.stream))
@@ -189,22 +189,31 @@ pub fn build_http_request(cfg: HttpAdapterConfig, req: bloodpool.model.ChatReque
     apply_auth_header(move http_req, cfg.kind, cred)?
 }
 
+/// Builds a hardened `http.ClientRequest` with finite timeouts, body limits, non-credential
+/// headers, and provider-specific credential custody.
+pub fn build_http_request(cfg: HttpAdapterConfig, req: bloodpool.model.ChatRequest, cred: Option<bloodpool.model.SecretCredential>) -> http.ClientRequest fails { AdapterError } {
+    build_http_request_borrowed(cfg, req, opt_cred_view(cred))?
+}
+
 priv fn max_u64(a: u64, b: u64) -> u64 { if a >= b { a } else { b } }
 
 /// Monotonically merges token usage counters so cumulative or repeated frames never double-count.
 pub fn merge_token_usage(cur: bloodpool.model.TokenUsage, next: bloodpool.model.TokenUsage) -> bloodpool.model.TokenUsage { bloodpool.model.TokenUsage { input_tokens: max_u64(cur.input_tokens, next.input_tokens), output_tokens: max_u64(cur.output_tokens, next.output_tokens), cached_tokens: max_u64(cur.cached_tokens, next.cached_tokens), reasoning_tokens: max_u64(cur.reasoning_tokens, next.reasoning_tokens) } }
-/// Bounded deterministic deduplicator for `provider_response_id` values.
-pub struct ResponseIdDedup { priv max_entries: u64, priv seen: Set<str>, priv order: Vec<str>, priv duplicate_count: u64 }
-pub fn ResponseIdDedup.new(max_entries: u64) -> ResponseIdDedup { ResponseIdDedup { max_entries: if max_entries == 0u64 { DEFAULT_MAX_DEDUP_IDS } else { max_entries }, seen: Set.new<str>(), order: Vec.new<str>(), duplicate_count: 0u64 } }
+/// Bounded deterministic FIFO ring deduplicator for `provider_response_id` values (O(1) eviction).
+pub struct ResponseIdDedup { priv max_entries: u64, priv seen: Set<str>, priv ring: Vec<str>, priv head: u64, priv duplicate_count: u64 }
+pub fn ResponseIdDedup.new(max_entries: u64) -> ResponseIdDedup {
+    ResponseIdDedup { max_entries: if max_entries == 0u64 { DEFAULT_MAX_DEDUP_IDS } else { max_entries }, seen: Set.new<str>(), ring: Vec.new<str>(), head: 0u64, duplicate_count: 0u64 }
+}
 pub fn ResponseIdDedup.check_and_record(mut d: ResponseIdDedup, response_id: str) -> bool {
     if response_id.is_empty() { return true }
     if d.seen.contains(response_id) { d.duplicate_count = d.duplicate_count + 1u64; return false }
-    if d.order.len() >= d.max_entries && !d.order.is_empty() {
-        let oldest: str = d.order[0].clone(); let next_order: Vec<str> = Vec.new<str>()
-        for i in 1u64..d.order.len() { next_order.push(d.order[i].clone()) }
-        d.order = move next_order; let _ = d.seen.remove(oldest)
+    if d.ring.len() < d.max_entries { d.ring.push(response_id.clone()) }
+    else if !d.ring.is_empty() {
+        let evicted: str = std.Vec.replace<str>(mut d.ring, d.head, response_id.clone()) catch { _ => "" }
+        if !evicted.is_empty() { let _ = d.seen.remove(evicted) }
+        d.head = (d.head + 1u64) % d.ring.len()
     }
-    let _ = d.seen.insert(response_id.clone()); d.order.push(response_id.clone()); true
+    let _ = d.seen.insert(response_id.clone()); true
 }
 pub fn ResponseIdDedup.contains(d: ResponseIdDedup, response_id: str) -> bool { d.seen.contains(response_id) }
 pub fn ResponseIdDedup.len(d: ResponseIdDedup) -> u64 { d.seen.len() }
@@ -427,17 +436,16 @@ pub fn decode_http_response(
     AdapterOutcome { response: chat, events, duplicate_response_id: !dedup.check_and_record(chat.provider_response_id), duplicate_stream_chunks: dup_chunks }
 }
 
-/// Executes a chat completion or SSE/NDJSON streaming request over `pkg/http`.
-/// Enforces Layer-1 DLP egress policy, `max_redirects=0`, finite timeouts, credential custody,
-/// and `provider_response_id` deduplication.
-pub fn execute_chat(
-    cfg: HttpAdapterConfig, req: bloodpool.model.ChatRequest, cred: Option<bloodpool.model.SecretCredential>,
+/// Executes a chat completion or SSE/NDJSON streaming request over `pkg/http` using a borrowed
+/// credential view so cached linear credentials never need cloning.
+pub fn execute_chat_borrowed(
+    cfg: HttpAdapterConfig, req: bloodpool.model.ChatRequest, cred: Option<view bloodpool.model.SecretCredential>,
     policy: bloodpool.security.EgressPolicy, mut dedup: ResponseIdDedup,
 ) -> AdapterOutcome needs { http.Client } fails { AdapterError } {
     HttpAdapterConfig.validate(cfg)?
     let target_url: str = resolve_target_url(cfg, req.model, req.stream)
     bloodpool.security.validate_egress(policy, target_url, cred.is_some(), cfg.residency, cfg.zero_retention, cfg.no_training) catch { e => fail .EgressDenied { message: std.text.show(e) } }
-    let http_req: http.ClientRequest = build_http_request(cfg, req, cred)?
+    let http_req: http.ClientRequest = build_http_request_borrowed(cfg, req, cred)?
     if !req.stream {
         let resp: http.ClientResponse = http.execute_with_redirects(http_req, adapter_redirect_config()) catch { e => fail map_http_client_error(e) }
         return decode_http_response(cfg, req.request_id, target_url, false, resp, mut dedup)?
@@ -448,4 +456,12 @@ pub fn execute_chat(
     let raw: Vec<u8> = read_opened_bytes(move handle, cfg.max_response_bytes)?
     let (chat, events, dup_chunks) = if cfg.kind == .Ollama { parse_ndjson_bytes(cfg, req.request_id, raw.view_of())? } else { parse_sse_bytes(cfg, req.request_id, raw.view_of())? }
     AdapterOutcome { response: chat, events, duplicate_response_id: !dedup.check_and_record(chat.provider_response_id), duplicate_stream_chunks: dup_chunks }
+}
+
+/// Executes a chat completion or SSE/NDJSON streaming request over `pkg/http`.
+pub fn execute_chat(
+    cfg: HttpAdapterConfig, req: bloodpool.model.ChatRequest, cred: Option<bloodpool.model.SecretCredential>,
+    policy: bloodpool.security.EgressPolicy, mut dedup: ResponseIdDedup,
+) -> AdapterOutcome needs { http.Client } fails { AdapterError } {
+    execute_chat_borrowed(cfg, req, opt_cred_view(cred), policy, mut dedup)?
 }

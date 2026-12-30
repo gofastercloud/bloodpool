@@ -160,9 +160,9 @@ priv fn has_crlf(s: str) -> bool {
     false
 }
 
-priv fn show_redacted_headers(headers: Map<str, str>, mut s: str) {
+priv fn show_redacted_headers(headers: Map<str, str>) -> str {
     let masked: std.Redacted<str> = std.Redacted.new<str>(REDACTED_VALUE.clone())
-    s.push("{")
+    let s: str = "{"
     let ks = headers.keys_view()
     for i in 0..ks.len() {
         if i > 0u64 { s.push(", ") }
@@ -171,47 +171,53 @@ priv fn show_redacted_headers(headers: Map<str, str>, mut s: str) {
         std.Show.show(masked, mut s)
     }
     s.push("}")
+    s
 }
 
-priv fn put_json_field<T: std.Json>(mut out: [u8], mut at: u64, first: bool, name: str, val: T) {
-    if !first { std.json.put(mut out, mut at, ",") }
-    std.Json.to_json(name, mut out, mut at)
-    std.json.put(mut out, mut at, ":")
-    std.Json.to_json(val, mut out, mut at)
+priv fn put_json_field<T: std.Json>(mut out: [u8], at: u64, first: bool, name: str, val: T) -> u64 {
+    let pos: u64 = at
+    if !first { std.json.put(mut out, mut pos, ",") }
+    std.Json.to_json(name, mut out, mut pos)
+    std.json.put(mut out, mut pos, ":")
+    std.Json.to_json(val, mut out, mut pos)
+    pos
 }
 
-priv fn put_json_redacted_headers(headers: Map<str, str>, mut out: [u8], mut at: u64) {
+priv fn put_json_redacted_headers(headers: Map<str, str>, mut out: [u8], at: u64) -> u64 {
+    let pos: u64 = at
     let masked: std.Redacted<str> = std.Redacted.new<str>(REDACTED_VALUE.clone())
-    std.json.put(mut out, mut at, ",\"headers\":{")
+    std.json.put(mut out, mut pos, ",\"headers\":{")
     let ks = headers.keys_view()
     for i in 0..ks.len() {
-        if i > 0u64 { std.json.put(mut out, mut at, ",") }
-        std.Json.to_json(ks[i], mut out, mut at)
-        std.json.put(mut out, mut at, ":")
-        std.Json.to_json(masked, mut out, mut at)
+        if i > 0u64 { std.json.put(mut out, mut pos, ",") }
+        std.Json.to_json(ks[i], mut out, mut pos)
+        std.json.put(mut out, mut pos, ":")
+        std.Json.to_json(masked, mut out, mut pos)
     }
-    std.json.put(mut out, mut at, "}")
+    std.json.put(mut out, mut pos, "}")
+    pos
 }
 
-priv fn show_kv<T: std.Show>(mut s: str, sep: str, name: str, val: T) {
-    s.push("${sep}${name}: ")
+priv fn show_kv<T: std.Show>(sep: str, name: str, val: T) -> str {
+    let s: str = "${sep}${name}: "
     std.Show.show(val, mut s)
+    s
 }
 
 impl std.Show for ProviderProfile {
     fn show(p: ProviderProfile, mut s: str) {
         s.push("ProviderProfile { ")
-        show_kv(mut s, "", "name", p.name)
+        s.push(show_kv("", "name", p.name))
         s.push(", kind: ${p.kind}")
-        show_kv(mut s, ", ", "endpoint", p.endpoint)
-        show_kv(mut s, ", ", "command", p.command)
-        show_kv(mut s, ", ", "args", p.args)
-        show_kv(mut s, ", ", "model", p.model)
-        show_kv(mut s, ", ", "cred_env", p.cred_env)
+        s.push(show_kv(", ", "endpoint", p.endpoint))
+        s.push(show_kv(", ", "command", p.command))
+        s.push(show_kv(", ", "args", p.args))
+        s.push(show_kv(", ", "model", p.model))
+        s.push(show_kv(", ", "cred_env", p.cred_env))
         s.push(", headers: ")
-        show_redacted_headers(p.headers, mut s)
+        s.push(show_redacted_headers(p.headers))
         s.push(", residency: ${p.residency}, zero_retention: ${p.zero_retention}, no_training: ${p.no_training}, priority: ${p.priority}")
-        show_kv(mut s, ", ", "fallbacks", p.fallbacks)
+        s.push(show_kv(", ", "fallbacks", p.fallbacks))
         s.push(", enabled: ${p.enabled}, rate_limit: ${p.rate_limit}, timeouts: ${p.timeouts} }")
     }
 }
@@ -219,22 +225,22 @@ impl std.Show for ProviderProfile {
 impl std.Json for ProviderProfile {
     fn to_json(p: ProviderProfile, mut out: [u8], mut at: u64) {
         std.json.put(mut out, mut at, "{")
-        put_json_field(mut out, mut at, true, "name", p.name)
-        put_json_field(mut out, mut at, false, "kind", p.kind)
-        put_json_field(mut out, mut at, false, "endpoint", p.endpoint)
-        put_json_field(mut out, mut at, false, "command", p.command)
-        put_json_field(mut out, mut at, false, "args", p.args)
-        put_json_field(mut out, mut at, false, "model", p.model)
-        put_json_field(mut out, mut at, false, "cred_env", p.cred_env)
-        put_json_redacted_headers(p.headers, mut out, mut at)
-        put_json_field(mut out, mut at, false, "residency", p.residency)
-        put_json_field(mut out, mut at, false, "zero_retention", p.zero_retention)
-        put_json_field(mut out, mut at, false, "no_training", p.no_training)
-        put_json_field(mut out, mut at, false, "priority", p.priority)
-        put_json_field(mut out, mut at, false, "fallbacks", p.fallbacks)
-        put_json_field(mut out, mut at, false, "enabled", p.enabled)
-        put_json_field(mut out, mut at, false, "rate_limit", p.rate_limit)
-        put_json_field(mut out, mut at, false, "timeouts", p.timeouts)
+        at = put_json_field(mut out, at, true, "name", p.name)
+        at = put_json_field(mut out, at, false, "kind", p.kind)
+        at = put_json_field(mut out, at, false, "endpoint", p.endpoint)
+        at = put_json_field(mut out, at, false, "command", p.command)
+        at = put_json_field(mut out, at, false, "args", p.args)
+        at = put_json_field(mut out, at, false, "model", p.model)
+        at = put_json_field(mut out, at, false, "cred_env", p.cred_env)
+        at = put_json_redacted_headers(p.headers, mut out, at)
+        at = put_json_field(mut out, at, false, "residency", p.residency)
+        at = put_json_field(mut out, at, false, "zero_retention", p.zero_retention)
+        at = put_json_field(mut out, at, false, "no_training", p.no_training)
+        at = put_json_field(mut out, at, false, "priority", p.priority)
+        at = put_json_field(mut out, at, false, "fallbacks", p.fallbacks)
+        at = put_json_field(mut out, at, false, "enabled", p.enabled)
+        at = put_json_field(mut out, at, false, "rate_limit", p.rate_limit)
+        at = put_json_field(mut out, at, false, "timeouts", p.timeouts)
         std.json.put(mut out, mut at, "}")
     }
     fn from_json(_b: [u8], mut at: u64) -> ProviderProfile fails { std.json.Bad } { fail std.json.Bad { at, field: .None, expected: "ProviderProfile (use load_yaml)", found: .Other } }
@@ -245,12 +251,12 @@ impl std.Json for ProviderProfile {
 impl std.Show for GatewayConfig {
     fn show(c: GatewayConfig, mut s: str) {
         s.push("GatewayConfig { ")
-        show_kv(mut s, "", "socket_path", c.socket_path)
-        show_kv(mut s, ", ", "telltale_uds", c.telltale_uds)
+        s.push(show_kv("", "socket_path", c.socket_path))
+        s.push(show_kv(", ", "telltale_uds", c.telltale_uds))
         s.push(", telltale_enabled: ${c.telltale_enabled}, default_policy: ${c.default_policy}")
-        show_kv(mut s, ", ", "allowed_hosts", c.allowed_hosts)
+        s.push(show_kv(", ", "allowed_hosts", c.allowed_hosts))
         s.push(", max_body_bytes: ${c.max_body_bytes}, max_pool_sessions: ${c.max_pool_sessions}")
-        show_kv(mut s, ", ", "providers", c.providers)
+        s.push(show_kv(", ", "providers", c.providers))
         s.push(" }")
     }
 }
@@ -258,14 +264,14 @@ impl std.Show for GatewayConfig {
 impl std.Json for GatewayConfig {
     fn to_json(c: GatewayConfig, mut out: [u8], mut at: u64) {
         std.json.put(mut out, mut at, "{")
-        put_json_field(mut out, mut at, true, "socket_path", c.socket_path)
-        put_json_field(mut out, mut at, false, "telltale_uds", c.telltale_uds)
-        put_json_field(mut out, mut at, false, "telltale_enabled", c.telltale_enabled)
-        put_json_field(mut out, mut at, false, "default_policy", c.default_policy)
-        put_json_field(mut out, mut at, false, "allowed_hosts", c.allowed_hosts)
-        put_json_field(mut out, mut at, false, "max_body_bytes", c.max_body_bytes)
-        put_json_field(mut out, mut at, false, "max_pool_sessions", c.max_pool_sessions)
-        put_json_field(mut out, mut at, false, "providers", c.providers)
+        at = put_json_field(mut out, at, true, "socket_path", c.socket_path)
+        at = put_json_field(mut out, at, false, "telltale_uds", c.telltale_uds)
+        at = put_json_field(mut out, at, false, "telltale_enabled", c.telltale_enabled)
+        at = put_json_field(mut out, at, false, "default_policy", c.default_policy)
+        at = put_json_field(mut out, at, false, "allowed_hosts", c.allowed_hosts)
+        at = put_json_field(mut out, at, false, "max_body_bytes", c.max_body_bytes)
+        at = put_json_field(mut out, at, false, "max_pool_sessions", c.max_pool_sessions)
+        at = put_json_field(mut out, at, false, "providers", c.providers)
         std.json.put(mut out, mut at, "}")
     }
     fn from_json(_b: [u8], mut at: u64) -> GatewayConfig fails { std.json.Bad } { fail std.json.Bad { at, field: .None, expected: "GatewayConfig (use load_yaml)", found: .Other } }
@@ -448,10 +454,16 @@ pub fn load_yaml_file(path: str) -> GatewayConfig needs { std.sys.Fs } fails { C
     load_yaml(text)?
 }
 
-/// Reads the provider's configured environment variable into a wiped linear [[SecretCredential]].
+/// Reads the provider's configured environment variable into a wiped linear [[SecretCredential]],
+/// zeroising the intermediate `str` buffer before returning.
 pub fn resolve_credential(p: ProviderProfile) -> Option<SecretCredential> needs { std.sys.Env } fails { ConfigError } {
     let .Some(env_name) = p.cred_env else { return .None }
     let .Some(raw_val) = std.sys.Env.var(env_name) else { fail .MissingCredential { provider: p.name.clone(), env_var: env_name.clone() } }
-    if raw_val.is_empty() { fail .MissingCredential { provider: p.name.clone(), env_var: env_name.clone() } }
-    .Some(SecretCredential.from_str(p.name, raw_val))
+    if raw_val.is_empty() {
+        std.text.zeroize(mut raw_val)
+        fail .MissingCredential { provider: p.name.clone(), env_var: env_name.clone() }
+    }
+    let cred = SecretCredential.from_str(p.name, raw_val)
+    std.text.zeroize(mut raw_val)
+    .Some(cred)
 }
