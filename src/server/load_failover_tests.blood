@@ -354,3 +354,54 @@ test "std.crypto.Secret from_mut, zeroize, wipe, and Show/Json redaction leave z
     std.text.zeroize(mut txt_buf)
     assert(buffer_all_zero(std.bytes.of_str(txt_buf).view_of()))
 }
+
+test "non-EOF UDS framing serves split Content-Length, GET, 413, and 501 without shutdown_write" {
+    let st_sh = mk_live_stack(mk_three_tier_cfg(), "prim", test_breaker(2u64, 3u64), "", false)?
+    provide { std.sys.Host } {
+        let (p, n) = std.sys.Fs.temp_seed("bp-noeof-uds")
+        let dir: str = "/tmp/bp-noeof-uds-${p}-${n}"; let sock: str = "${dir}/gw.sock"
+        let cfg_gw = daemon_cfg(sock, 8u64, 32u64)
+        let .Ok(fd) = try { listen_hardened(cfg_gw)? } else { drop_live_stack(move st_sh); assert(false); return }
+        let clk = new_det_clock(2_000u64, 10u64); let tt = new_capture_tt()
+        let d = GatewayDaemon.new(cfg_gw, bloodpool.telemetry.TelltaleConfig.disabled())
+        let s200 = http.ClientStubConfig.empty().with_route(stub_route(200u16, ok_json_body("resp-noeof", "uds-noeof-ok")))
+
+        // Split head and body with NO shutdown_write call: proves incremental framing avoids EOF deadlock.
+        let payload: str = chat_payload("no-eof-check")
+        let head_str: str = "POST ${PATH_CHAT_COMPLETIONS} HTTP/1.1\r\nHost: localhost\r\nX-Client-Id: noeof1\r\nContent-Length: ${payload.len()}\r\nConnection: close\r\n\r\n"
+        let .Ok(c1) = try { std.sys.Unix.connect(sock)? } else { std.sys.Net.close_quiet(move fd); drop_live_stack(move st_sh); drop_capture_tt(move tt); drop_det_clock(move clk); assert(false); return }
+        let _ = try { std.sys.Net.send(c1, std.bytes.of_str(head_str).view_of())? }
+        let _ = try { std.sys.Net.send(c1, std.bytes.of_str(payload).view_of())? }
+        let d1 = provide { DetClock(move clk.share()), CaptureTt(move tt.share()), http.Client.Stub(s200), LiveStackBackend(move st_sh.share()) } { GatewayDaemon.serve_listener(move d, fd, 1u64) }
+        let b1 = std.bytes.Bytes.with_capacity(2_048u64); let _ = try { std.sys.Net.recv_upto(c1, mut b1, 2_048u64)? }
+        let r1_txt: str = b1.to_str() catch { _ => "" }
+        assert(status_of_http(r1_txt) == "200" && r1_txt.contains("uds-noeof-ok"))
+        std.sys.Net.close_quiet(move c1)
+
+        // GET /v1/health with NO Content-Length and NO shutdown_write.
+        let .Ok(c2) = try { std.sys.Unix.connect(sock)? } else { std.sys.Net.close_quiet(move fd); drop_live_stack(move st_sh); drop_capture_tt(move tt); drop_det_clock(move clk); assert(false); return }
+        let _ = try { std.sys.Net.send(c2, std.bytes.of_str("GET ${PATH_HEALTH} HTTP/1.1\r\nHost: localhost\r\n\r\n").view_of())? }
+        let d2 = provide { DetClock(move clk.share()), CaptureTt(move tt.share()), http.Client.Stub(http.ClientStubConfig.empty()), LiveStackBackend(move st_sh.share()) } { GatewayDaemon.serve_listener(move d1, fd, 1u64) }
+        let b2 = std.bytes.Bytes.with_capacity(1_024u64); let _ = try { std.sys.Net.recv_upto(c2, mut b2, 1_024u64)? }
+        assert(status_of_http(b2.to_str() catch { _ => "" }) == "200")
+        std.sys.Net.close_quiet(move c2)
+
+        // Oversized Content-Length header only (no body, no shutdown_write) is rejected immediately with 413.
+        let .Ok(c3) = try { std.sys.Unix.connect(sock)? } else { std.sys.Net.close_quiet(move fd); drop_live_stack(move st_sh); drop_capture_tt(move tt); drop_det_clock(move clk); assert(false); return }
+        let _ = try { std.sys.Net.send(c3, std.bytes.of_str("POST ${PATH_CHAT_COMPLETIONS} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 999999\r\n\r\n").view_of())? }
+        let d3 = provide { DetClock(move clk.share()), CaptureTt(move tt.share()), http.Client.Stub(http.ClientStubConfig.empty()), LiveStackBackend(move st_sh.share()) } { GatewayDaemon.serve_listener(move d2, fd, 1u64) }
+        let b3 = std.bytes.Bytes.with_capacity(1_024u64); let _ = try { std.sys.Net.recv_upto(c3, mut b3, 1_024u64)? }
+        assert(status_of_http(b3.to_str() catch { _ => "" }) == "413" && d3.stats().body_too_large == 1u64)
+        std.sys.Net.close_quiet(move c3)
+
+        // Chunked transfer-encoding (no shutdown_write) is rejected immediately with 501.
+        let .Ok(c4) = try { std.sys.Unix.connect(sock)? } else { std.sys.Net.close_quiet(move fd); drop_live_stack(move st_sh); drop_capture_tt(move tt); drop_det_clock(move clk); assert(false); return }
+        let _ = try { std.sys.Net.send(c4, std.bytes.of_str("POST ${PATH_CHAT_COMPLETIONS} HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n").view_of())? }
+        let d4 = provide { DetClock(move clk.share()), CaptureTt(move tt.share()), http.Client.Stub(http.ClientStubConfig.empty()), LiveStackBackend(move st_sh.share()) } { GatewayDaemon.serve_listener(move d3, fd, 1u64) }
+        let b4 = std.bytes.Bytes.with_capacity(1_024u64); let _ = try { std.sys.Net.recv_upto(c4, mut b4, 1_024u64)? }
+        assert(status_of_http(b4.to_str() catch { _ => "" }) == "501" && d4.stats().errors == 1u64)
+        std.sys.Net.close_quiet(move c4); std.sys.Net.close_quiet(move fd)
+        drop_live_stack(move st_sh); drop_capture_tt(move tt); drop_det_clock(move clk)
+        let _ = try { std.sys.Fs.remove_tree(dir)? }
+    }
+}

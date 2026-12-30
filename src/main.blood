@@ -25,7 +25,7 @@ pub struct CliOptions {
 
 /// Returns the concise CLI usage help text.
 pub fn usage_text() -> str {
-    "BloodPool — Security-first warm multi-provider agent & LLM multiplexer\n\nUsage:\n  bloodpool <command> [options]\n\nCommands:\n  serve    Start the hardened 0700 Unix-socket gateway daemon\n  status   Query /v1/status from a running gateway\n  health   Query /v1/health from a running gateway (exit 0 healthy, 1 degraded)\n  doctor   Validate config, egress rules, credentials, socket dir, and telemetry\n  mcp      Run the consolidated stdio MCP server\n  chat     Send a single chat prompt via the gateway or in-process runtime\n  help     Show this help message\n  version  Print the BloodPool version\n\nOptions:\n  --config <path>        Path to gateway YAML configuration\n  --socket <path>        Unix domain socket path\n  --telltale-uds <path>  Optional Telltale ingest socket path\n  --no-telltale          Disable Telltale telemetry emission\n  --model <name>         Model override for chat\n  --provider <name>      Preferred provider override for chat\n  --prompt <text>        Prompt text for chat\n  --system <text>        System prompt for chat\n  --max-tokens <n>       Maximum output tokens for chat\n  --max-requests <n>     Stop serve after n requests (0 = unlimited)\n"
+    "BloodPool — Security-first warm multi-provider agent & LLM multiplexer\n\nUsage:\n  bloodpool <command> [options]\n\nCommands:\n  serve    Start the hardened 0700 Unix-socket gateway daemon\n  status   Query /v1/status from a running gateway\n  health   Query /v1/health from a running gateway (exit 0 healthy, 1 degraded)\n  doctor   Validate config, egress rules, credentials, socket dir, and telemetry\n  mcp      Run the consolidated stdio MCP server\n  chat     Send a single chat prompt via the gateway or in-process runtime\n  help     Show this help message\n  version  Print the BloodPool version\n\nOptions:\n  --config <path>        Path to gateway YAML configuration\n  --socket <path>        Unix domain socket path\n  ${telemetry.FLAG_TELLTALE_UDS} <path>  Optional Telltale ingest socket path\n  ${telemetry.FLAG_NO_TELLTALE}          Disable Telltale telemetry emission\n  --model <name>         Model override for chat\n  --provider <name>      Preferred provider override for chat\n  --prompt <text>        Prompt text for chat\n  --system <text>        System prompt for chat\n  --max-tokens <n>       Maximum output tokens for chat\n  --max-requests <n>     Stop serve after n requests (0 = unlimited)\n"
 }
 
 fn tail_after(s: str, from: u64) -> str {
@@ -41,55 +41,55 @@ fn parse_u64_strict(raw: str) -> Option<u64> {
     .Some(v)
 }
 
-fn take_flag_val(args: Vec<str>, mut idx: u64, flag: str) -> Option<str> fails { CliError } {
+fn take_flag_val(args: Vec<str>, idx: u64, flag: str) -> Option<(str, u64)> fails { CliError } {
     let a = args[idx]; let eq = "${flag}="
     if a == flag {
         if idx + 1u64 >= args.len() { fail CliError { message: "missing value for ${flag}" } }
-        idx = idx + 1u64; return .Some(args[idx].clone())
+        return .Some((args[idx + 1u64].clone(), idx + 2u64))
     }
-    if a.starts_with(eq) { .Some(tail_after(a, eq.len())) } else { .None }
+    if a.starts_with(eq) { .Some((tail_after(a, eq.len()), idx + 1u64)) } else { .None }
 }
 
-fn parse_opt_value(mut opts: CliOptions, args: Vec<str>, mut i: u64) -> bool fails { CliError } {
-    if take_flag_val(args, mut i, "--config")? is .Some(v) { opts.config_path = .Some(v); return true }
-    if take_flag_val(args, mut i, "--socket")? is .Some(v) { opts.socket_path = .Some(v); return true }
-    if take_flag_val(args, mut i, "--model")? is .Some(v) { opts.model = .Some(v); return true }
-    if take_flag_val(args, mut i, "--provider")? is .Some(v) { opts.provider = .Some(v); return true }
-    if take_flag_val(args, mut i, "--prompt")? is .Some(v) { opts.prompt = .Some(v); return true }
-    if take_flag_val(args, mut i, "--system")? is .Some(v) { opts.system = .Some(v); return true }
-    if take_flag_val(args, mut i, "--max-tokens")? is .Some(v) {
+fn parse_opt_value(mut opts: CliOptions, args: Vec<str>, i: u64) -> Option<u64> fails { CliError } {
+    if take_flag_val(args, i, "--config")? is .Some((v, next)) { opts.config_path = .Some(v); return .Some(next) }
+    if take_flag_val(args, i, "--socket")? is .Some((v, next)) { opts.socket_path = .Some(v); return .Some(next) }
+    if take_flag_val(args, i, "--model")? is .Some((v, next)) { opts.model = .Some(v); return .Some(next) }
+    if take_flag_val(args, i, "--provider")? is .Some((v, next)) { opts.provider = .Some(v); return .Some(next) }
+    if take_flag_val(args, i, "--prompt")? is .Some((v, next)) { opts.prompt = .Some(v); return .Some(next) }
+    if take_flag_val(args, i, "--system")? is .Some((v, next)) { opts.system = .Some(v); return .Some(next) }
+    if take_flag_val(args, i, "--max-tokens")? is .Some((v, next)) {
         let .Some(n) = parse_u64_strict(v) else { fail CliError { message: "invalid --max-tokens value: '${v}'" } }
-        if n == 0u64 { fail CliError { message: "--max-tokens must be >= 1" } }; opts.max_tokens = .Some(n); return true
+        if n == 0u64 { fail CliError { message: "--max-tokens must be >= 1" } }; opts.max_tokens = .Some(n); return .Some(next)
     }
-    if take_flag_val(args, mut i, "--max-requests")? is .Some(v) {
+    if take_flag_val(args, i, "--max-requests")? is .Some((v, next)) {
         let .Some(n) = parse_u64_strict(v) else { fail CliError { message: "invalid --max-requests value: '${v}'" } }
-        opts.max_requests = n; return true
+        opts.max_requests = n; return .Some(next)
     }
-    false
+    .None
 }
 fn is_valid_command(cmd: str) -> bool { cmd == "serve" || cmd == "status" || cmd == "health" || cmd == "doctor" || cmd == "mcp" || cmd == "chat" || cmd == "help" || cmd == "version" }
 
-fn parse_positional(mut opts: CliOptions, a: str, mut saw_cmd: bool) -> bool fails { CliError } {
+fn parse_positional(mut opts: CliOptions, a: str, saw_cmd: bool) -> bool fails { CliError } {
     if !saw_cmd {
         if !is_valid_command(a) { fail CliError { message: "unknown command: '${a}'" } }
-        opts.command = a.clone(); saw_cmd = true; return false
+        opts.command = a.clone(); return true
     }
-    if opts.command == "chat" && opts.prompt.is_none() { opts.prompt = .Some(a.clone()); return false }
+    if opts.command == "chat" && opts.prompt.is_none() { opts.prompt = .Some(a.clone()); return true }
     fail CliError { message: "unexpected positional argument: '${a}'" }
 }
 
-fn step_cli_arg(mut opts: CliOptions, args: Vec<str>, mut i: u64, mut saw_cmd: bool) -> bool fails { CliError } {
+fn step_cli_arg(mut opts: CliOptions, args: Vec<str>, i: u64, saw_cmd: bool) -> (bool, u64, bool) fails { CliError } {
     let a = args[i]
-    if a == "-h" || a == "--help" { opts.command = "help"; return true }
-    if a == "-V" || a == "--version" { opts.command = "version"; return true }
-    if a == telemetry.FLAG_NO_TELLTALE || a.starts_with("${telemetry.FLAG_TELLTALE_UDS}=") { return false }
+    if a == "-h" || a == "--help" { opts.command = "help"; return (true, i + 1u64, saw_cmd) }
+    if a == "-V" || a == "--version" { opts.command = "version"; return (true, i + 1u64, saw_cmd) }
+    if a == telemetry.FLAG_NO_TELLTALE || a.starts_with("${telemetry.FLAG_TELLTALE_UDS}=") { return (false, i + 1u64, saw_cmd) }
     if a == telemetry.FLAG_TELLTALE_UDS {
         if i + 1u64 >= args.len() { fail CliError { message: "missing value for ${telemetry.FLAG_TELLTALE_UDS}" } }
-        i = i + 1u64; return false
+        return (false, i + 2u64, saw_cmd)
     }
-    if parse_opt_value(mut opts, args, mut i)? { return false }
+    if parse_opt_value(mut opts, args, i)? is .Some(next) { return (false, next, saw_cmd) }
     if a.starts_with("-") { fail CliError { message: "unknown option: '${a}'" } }
-    parse_positional(mut opts, a, mut saw_cmd)?
+    (false, i + 1u64, parse_positional(mut opts, a, saw_cmd)?)
 }
 
 /// Parses CLI arguments (excluding argv[0]) into [[CliOptions]].
@@ -98,8 +98,9 @@ pub fn parse_cli_args(args: Vec<str>) -> CliOptions fails { CliError } {
     let opts = CliOptions { telltale_uds: tt_uds, no_telltale: no_tt }
     let saw_cmd: bool = false; let i: u64 = 0u64
     while i < args.len() {
-        if step_cli_arg(mut opts, args, mut i, mut saw_cmd)? { return opts }
-        i = i + 1u64
+        let (done, next_i, next_saw_cmd) = step_cli_arg(mut opts, args, i, saw_cmd)?
+        i = next_i; saw_cmd = next_saw_cmd
+        if done { return opts }
     }
     opts
 }
@@ -373,6 +374,7 @@ fn query_gateway_uds(sock: str, method: str, path: str, body: str) -> (u16, str)
     defer std.sys.Net.close_quiet(move fd)
     let req_wire = "${method} ${path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
     std.sys.Net.send(fd, std.bytes.of_str(req_wire).view_of()) catch { _ => fail CliError { message: "failed writing to gateway socket" } }
+    let _ = try { std.sys.Net.shutdown_write(fd)? }
     let out: Vec<u8> = Vec.new<u8>()
     while out.len() < MAX_CLIENT_RESP_BYTES {
         let buf = std.bytes.Bytes.with_capacity(CLIENT_READ_CHUNK)
@@ -386,7 +388,7 @@ fn query_gateway_uds(sock: str, method: str, path: str, body: str) -> (u16, str)
 }
 
 fn run_serve(opts: CliOptions, raw_args: Vec<str>) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, http.Client, providers.AcpTransport, telemetry.TelltaleClock, telemetry.TelltaleTransport }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, http.Client, providers.AcpTransport, telemetry.TelltaleClock, telemetry.TelltaleTransport }
 {
     let cfg = load_config(opts) catch { e => { write_err("bloodpool serve: ${e.message}"); return 1u8 } }
     let sock = resolve_socket_path(opts.socket_path, std.sys.Env.var(ENV_SOCKET), cfg.socket_path, std.sys.Env.var("XDG_RUNTIME_DIR"))
